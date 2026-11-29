@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -73,7 +75,9 @@ class FakeElement extends FakeNode {
   id = '';
   hidden = false;
   disabled = false;
+  selected = false;
   value = '';
+  max = 100;
   type = '';
   scrollHeight = 100;
   scrollTop = 100;
@@ -135,6 +139,16 @@ class FakeElement extends FakeNode {
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null;
   }
+  removeAttribute(name: string) {
+    this.attributes.delete(name);
+  }
+  remove() {
+    if (this.parentNode) {
+      const index = this.parentNode.children.indexOf(this);
+      if (index >= 0) this.parentNode.children.splice(index, 1);
+      this.parentNode = null;
+    }
+  }
 
   append(...nodes: FakeNode[]) {
     for (const node of nodes) {
@@ -174,6 +188,18 @@ class FakeElement extends FakeNode {
   }
 
   matches(selector: string): boolean {
+    if (selector === 'button[data-action]') {
+      return this.tagName === 'BUTTON' && typeof this.dataset['action'] === 'string';
+    }
+    const dotIndex = selector.indexOf('.');
+    if (dotIndex === 0) {
+      return this.classList.contains(selector.slice(1));
+    }
+    if (dotIndex > 0) {
+      const tag = selector.slice(0, dotIndex).toUpperCase();
+      const cls = selector.slice(dotIndex + 1);
+      return this.tagName === tag && this.classList.contains(cls);
+    }
     if (
       selector === 'pre' ||
       selector === 'table' ||
@@ -181,15 +207,6 @@ class FakeElement extends FakeNode {
       selector === 'button'
     ) {
       return this.tagName === selector.toUpperCase();
-    }
-    if (selector === 'button.copy-code') {
-      return this.tagName === 'BUTTON' && this.classList.contains('copy-code');
-    }
-    if (selector === '.code-block') {
-      return this.classList.contains('code-block');
-    }
-    if (selector === 'button[data-action]') {
-      return this.tagName === 'BUTTON' && typeof this.dataset['action'] === 'string';
     }
     return false;
   }
@@ -299,7 +316,7 @@ describe('chat.js webview behavior', () => {
     }
   });
 
-  async function mountWebview() {
+  async function mountWebview(includeExtendedDom = false) {
     vi.useFakeTimers();
     const posted: Record<string, unknown>[] = [];
     const windowListeners = new Map<string, ((event: Record<string, unknown>) => void)[]>();
@@ -326,10 +343,16 @@ describe('chat.js webview behavior', () => {
     const docBtn = new FakeElement('button');
     docBtn.dataset['action'] = 'doc';
     docBtn.disabled = true;
+    const fixBtn = new FakeElement('button');
+    fixBtn.dataset['action'] = 'fix';
+    fixBtn.disabled = true;
+    const reviewBtn = new FakeElement('button');
+    reviewBtn.dataset['action'] = 'review';
+    reviewBtn.disabled = true;
     const commitBtn = new FakeElement('button');
     commitBtn.dataset['action'] = 'commit';
     commitBtn.disabled = true;
-    welcome.append(contextHint, explainBtn, docBtn, commitBtn);
+    welcome.append(contextHint, explainBtn, docBtn, fixBtn, reviewBtn, commitBtn);
 
     const turns = new FakeElement('div');
     const form = new FakeElement('form');
@@ -343,6 +366,19 @@ describe('chat.js webview behavior', () => {
     const activity = new FakeElement('div');
     const readiness = new FakeElement('span');
 
+    const conversationSelect = new FakeElement('select');
+    const newChatBtn = new FakeElement('button');
+    const deleteChatBtn = new FakeElement('button');
+    deleteChatBtn.hidden = true;
+    const contextBar = new FakeElement('div');
+    const pinContextBtn = new FakeElement('button');
+    const budgetContainer = new FakeElement('div');
+    budgetContainer.hidden = true;
+    const budgetMeter = new FakeElement('progress');
+    const budgetLabel = new FakeElement('span');
+    const slashMenu = new FakeElement('div');
+    slashMenu.hidden = true;
+
     const byId: Record<string, FakeElement> = {
       conversation,
       welcome,
@@ -354,6 +390,19 @@ describe('chat.js webview behavior', () => {
       shortcuts,
       activity,
       readiness,
+      ...(includeExtendedDom
+        ? {
+            'conversation-select': conversationSelect,
+            'new-chat': newChatBtn,
+            'delete-chat': deleteChatBtn,
+            'context-bar': contextBar,
+            'pin-context': pinContextBtn,
+            'budget-container': budgetContainer,
+            'budget-meter': budgetMeter,
+            'budget-label': budgetLabel,
+            'slash-menu': slashMenu,
+          }
+        : {}),
     };
 
     const fakeDoc = {
@@ -432,6 +481,8 @@ describe('chat.js webview behavior', () => {
         welcome,
         explainBtn,
         docBtn,
+        fixBtn,
+        reviewBtn,
         commitBtn,
         turns,
         form,
@@ -440,6 +491,15 @@ describe('chat.js webview behavior', () => {
         stop,
         shortcuts,
         activity,
+        conversationSelect,
+        newChatBtn,
+        deleteChatBtn,
+        contextBar,
+        pinContextBtn,
+        budgetContainer,
+        budgetMeter,
+        budgetLabel,
+        slashMenu,
       },
       clipboard: fakeNavigator.clipboard,
       getClipboardText: () => clipboardText,
@@ -651,5 +711,465 @@ describe('chat.js webview behavior', () => {
     env.elements.turns.dispatch('click', { target: literalCopyBtn });
     await Promise.resolve();
     expect(env.getClipboardText()).toBe('/// Doubles the input.');
+  });
+
+  it('renders context chips, toggles/removes them, pins context, and updates budget bar synchronously', async () => {
+    const env = await mountWebview(true);
+    env.posted.length = 0;
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: 'app.ts',
+      turns: [],
+      busy: false,
+      readiness: 'On device',
+      contextChips: [
+        {
+          id: 'sel-1',
+          kind: 'selection',
+          source: 'auto',
+          label: 'Selection (app.ts)',
+          tokens: 140,
+          exact: false,
+          pinned: false,
+          enabled: true,
+        },
+        {
+          id: 'pin-1',
+          kind: 'file',
+          source: 'pinned',
+          label: 'utils.ts',
+          tokens: 300,
+          exact: true,
+          pinned: true,
+          enabled: true,
+        },
+        {
+          id: 'auto:stagedDiff',
+          kind: 'stagedDiff',
+          source: 'auto',
+          label: 'Staged diff',
+          detail: '3 files',
+          tokens: 0,
+          exact: false,
+          pinned: false,
+          enabled: false,
+          lazy: true,
+        },
+        {
+          id: 'auto:outline',
+          kind: 'outline',
+          source: 'auto',
+          label: 'Symbol outline',
+          detail: 'app.ts',
+          tokens: 0,
+          exact: false,
+          pinned: false,
+          enabled: false,
+          lazy: true,
+        },
+      ],
+      budget: {
+        usedInputTokens: 2600,
+        inputBudget: 3000,
+        reservedOutput: 1024,
+        totalWindow: 4096,
+        exact: false,
+        overflow: false,
+      },
+      slashCommands: [],
+      conversations: [{ id: 'conv-1', title: 'New chat', updatedAt: 100, turnCount: 0 }],
+      canInsertOrApply: false,
+    });
+
+    // Disabled chips are collapsed behind '+2 available' by default.
+    const togglesBeforeExpand = env.elements.contextBar.querySelectorAll('button.chip-toggle');
+    expect(togglesBeforeExpand).toHaveLength(2);
+    expect(togglesBeforeExpand[0]?.getAttribute('aria-pressed')).toBe('true');
+    expect(env.elements.contextBar.querySelectorAll('button.chip-remove')).toHaveLength(1);
+    const moreBtn = env.elements.contextBar.querySelector('button.chips-more-btn');
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn?.textContent).toBe('+2 available');
+    expect(moreBtn?.getAttribute('aria-expanded')).toBe('false');
+
+    // Expanding '+2 available' reveals disabled chips with aria-pressed="false" and detail instead of '~0 tok'.
+    env.elements.contextBar.dispatch('click', { target: moreBtn });
+    const toggles = env.elements.contextBar.querySelectorAll('button.chip-toggle');
+    expect(toggles).toHaveLength(4);
+    expect(toggles[2]?.getAttribute('aria-pressed')).toBe('false');
+    expect(toggles[2]?.querySelector('.chip-tokens')?.textContent).toBe('3 files');
+    expect(toggles[2]?.querySelector('.chip-tokens')?.textContent).not.toContain('~0 tok');
+    const hideBtn = env.elements.contextBar.querySelector('button.chips-more-btn');
+    expect(hideBtn?.textContent).toBe('Hide available');
+    expect(hideBtn?.getAttribute('aria-expanded')).toBe('true');
+
+    // Budget bar reflects >= 85% warning state.
+    expect(env.elements.budgetContainer.hidden).toBe(false);
+    expect(env.elements.budgetContainer.classList.contains('warning')).toBe(true);
+    expect(env.elements.budgetMeter.getAttribute('aria-valuenow')).toBe('2600');
+    expect(env.elements.budgetLabel.textContent).toContain('Near limit');
+
+    // Typing updates budget bar synchronously into overflow before debounce completes.
+    env.elements.input.value = 'x'.repeat(500);
+    env.elements.input.dispatch('input');
+    expect(env.elements.budgetContainer.classList.contains('overflow')).toBe(true);
+    expect(env.elements.budgetLabel.textContent).toContain('Over budget');
+
+    // Toggling auto chip posts toggleContext; removing pinned chip posts removeContext; + Pin posts pinContext.
+    env.elements.contextBar.dispatch('click', { target: toggles[0] });
+    expect(env.posted).toContainEqual({
+      type: 'toggleContext',
+      conversationId: 'conv-1',
+      itemId: 'sel-1',
+      enabled: false,
+    });
+
+    env.elements.contextBar.dispatch('click', { target: toggles[2] });
+    expect(env.posted).toContainEqual({
+      type: 'toggleContext',
+      conversationId: 'conv-1',
+      itemId: 'auto:stagedDiff',
+      enabled: true,
+    });
+
+    const removeBtn = env.elements.contextBar.querySelector('button.chip-remove');
+    env.elements.contextBar.dispatch('click', { target: removeBtn });
+    expect(env.posted).toContainEqual({
+      type: 'removeContext',
+      conversationId: 'conv-1',
+      itemId: 'pin-1',
+    });
+
+    env.elements.pinContextBtn.dispatch('click', { target: env.elements.pinContextBtn });
+    expect(env.posted).toContainEqual({
+      type: 'pinContext',
+      conversationId: 'conv-1',
+      target: 'pick',
+    });
+  });
+
+  it('gates welcome fix and review actions on cursor diagnostics and staged changes, and anchors slash popover via CSS', async () => {
+    const env = await mountWebview(true);
+    env.posted.length = 0;
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: undefined,
+      turns: [],
+      busy: false,
+      readiness: 'On device',
+      hasCursorDiagnostic: false,
+      hasStagedChanges: false,
+    });
+    expect(env.elements.fixBtn.disabled).toBe(true);
+    expect(env.elements.reviewBtn.disabled).toBe(true);
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: undefined,
+      turns: [],
+      busy: false,
+      readiness: 'On device',
+      hasCursorDiagnostic: true,
+      hasStagedChanges: true,
+    });
+    expect(env.elements.fixBtn.disabled).toBe(false);
+    expect(env.elements.reviewBtn.disabled).toBe(false);
+
+    env.elements.welcome.dispatch('click', { target: env.elements.fixBtn });
+    expect(env.posted).toContainEqual({ type: 'action', conversationId: 'conv-1', action: 'fix' });
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: undefined,
+      turns: [],
+      busy: false,
+      readiness: 'On device',
+      hasCursorDiagnostic: false,
+      hasStagedChanges: true,
+    });
+    env.elements.welcome.dispatch('click', { target: env.elements.reviewBtn });
+    expect(env.posted).toContainEqual({
+      type: 'action',
+      conversationId: 'conv-1',
+      action: 'review',
+    });
+
+    const cssPath = fileURLToPath(new URL('../../media/chat/chat.css', import.meta.url));
+    const css = readFileSync(cssPath, 'utf8');
+    expect(css).toMatch(/\.slash-menu\s*\{[^}]*position:\s*absolute/s);
+    expect(css).toMatch(/\.slash-menu\s*\{[^}]*bottom:\s*calc\(100%\s*\+\s*4px\)/s);
+    expect(css).toMatch(/\.context-chip\.disabled\s*\{[^}]*border-style:\s*dashed/s);
+  });
+
+  it('supports / command palette keyboard navigation, Tab fill, Escape close, and Enter execution', async () => {
+    const env = await mountWebview(true);
+    env.posted.length = 0;
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: undefined,
+      turns: [],
+      busy: false,
+      readiness: 'On device',
+      slashCommands: [
+        {
+          id: 'explain',
+          command: 'explain',
+          title: 'Explain',
+          description: 'Explain selected code',
+          source: 'builtin',
+        },
+        {
+          id: 'review',
+          command: 'review',
+          title: 'Review staged',
+          description: 'Review staged changes',
+          source: 'builtin',
+        },
+        {
+          id: 'tests',
+          command: 'tests',
+          title: 'Generate tests',
+          description: 'Generate unit test skeleton',
+          source: 'builtin',
+        },
+      ],
+    });
+
+    env.elements.input.value = '/';
+    env.elements.input.dispatch('input');
+    expect(env.elements.slashMenu.hidden).toBe(false);
+    expect(env.elements.input.getAttribute('aria-expanded')).toBe('true');
+    expect(env.elements.input.getAttribute('aria-activedescendant')).toBe('slash-opt-0');
+
+    // ArrowDown moves selection to 'review' (index 1).
+    env.dispatchDoc('keydown', {
+      target: env.elements.input,
+      key: 'ArrowDown',
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+    expect(env.elements.input.getAttribute('aria-activedescendant')).toBe('slash-opt-1');
+
+    // ArrowUp wraps/moves back to index 0; ArrowDown twice returns to index 1.
+    env.dispatchDoc('keydown', {
+      target: env.elements.input,
+      key: 'ArrowUp',
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+    expect(env.elements.input.getAttribute('aria-activedescendant')).toBe('slash-opt-0');
+
+    // Tab fills '/explain ' and closes menu.
+    env.dispatchDoc('keydown', {
+      target: env.elements.input,
+      key: 'Tab',
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+    expect(env.elements.input.value).toBe('/explain ');
+    expect(env.elements.slashMenu.hidden).toBe(true);
+
+    // Filter with '/re' -> matches 'review'; Escape closes menu; typing '/rev' reopens and Enter submits.
+    env.elements.input.value = '/re';
+    env.elements.input.dispatch('input');
+    expect(env.elements.slashMenu.querySelectorAll('.slash-option')).toHaveLength(1);
+
+    env.dispatchDoc('keydown', {
+      target: env.elements.input,
+      key: 'Escape',
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+    expect(env.elements.slashMenu.hidden).toBe(true);
+    expect(env.elements.input.getAttribute('aria-expanded')).toBe('false');
+
+    env.elements.input.value = '/rev';
+    env.elements.input.dispatch('input');
+    expect(env.elements.slashMenu.hidden).toBe(false);
+    env.dispatchDoc('keydown', {
+      target: env.elements.input,
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+    });
+    expect(env.posted).toContainEqual({
+      type: 'send',
+      conversationId: 'conv-1',
+      text: '/review',
+    });
+  });
+
+  it('provides Insert and Apply diff code-block toolbar actions, reply stats, Regenerate, follow-ups, and switcher', async () => {
+    const env = await mountWebview(true);
+    env.posted.length = 0;
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: 'app.ts',
+      turns: [
+        {
+          id: 't-1',
+          format: 'markdown',
+          workflowId: 'fix',
+          user: 'Fix bug',
+          assistant: '```ts\nconst fixed = 42;\n```',
+          notice: '',
+          stats: {
+            onDevice: true,
+            firstTokenMs: 142,
+            totalMs: 600,
+            tokensPerSec: 28.4,
+            chunkCount: 2,
+          },
+          followUps: [{ id: 'tests', label: 'Generate tests', workflowId: 'tests' }],
+        },
+      ],
+      busy: false,
+      readiness: 'On device',
+      conversations: [
+        { id: 'conv-1', title: 'Fix bug', updatedAt: 200, turnCount: 1 },
+        { id: 'conv-2', title: 'Earlier chat', updatedAt: 100, turnCount: 1 },
+      ],
+      canInsertOrApply: true,
+    });
+
+    // Verify parent chain .answer > .code-block > (.code-header + pre).
+    const pre = env.elements.turns.querySelector('pre');
+    expect(pre?.parentElement?.classList.contains('code-block')).toBe(true);
+    expect(pre?.parentElement?.parentElement?.classList.contains('answer')).toBe(true);
+
+    const insertBtn = env.elements.turns.querySelector('button.insert-code');
+    const applyBtn = env.elements.turns.querySelector('button.apply-code');
+    expect(insertBtn?.disabled).toBe(false);
+    expect(applyBtn?.disabled).toBe(false);
+
+    env.elements.turns.dispatch('click', { target: insertBtn });
+    expect(env.posted).toContainEqual({
+      type: 'codeAction',
+      conversationId: 'conv-1',
+      operation: 'insert',
+      code: 'const fixed = 42;',
+      languageId: 'ts',
+    });
+
+    env.elements.turns.dispatch('click', { target: applyBtn });
+    expect(env.posted).toContainEqual({
+      type: 'codeAction',
+      conversationId: 'conv-1',
+      operation: 'applyDiff',
+      code: 'const fixed = 42;',
+      languageId: 'ts',
+    });
+
+    // Reply stats & Regenerate double-click guard & follow-ups.
+    const statsEl = env.elements.turns.querySelector('.reply-stats');
+    expect(statsEl?.textContent).toBe('On-device · first token 142 ms · 28.4 tok/s · 2 chunks');
+
+    const regenBtn = env.elements.turns.querySelector('button.regenerate-btn');
+    env.elements.turns.dispatch('click', { target: regenBtn });
+    expect(regenBtn?.disabled).toBe(true);
+    // Second click before state sync is blocked by submitting guard.
+    env.elements.turns.dispatch('click', { target: regenBtn });
+    expect(env.posted.filter((m) => m['type'] === 'regenerate')).toHaveLength(1);
+
+    // Sync state back to unlock footer actions, then click follow-up.
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: 'app.ts',
+      turns: [
+        {
+          id: 't-1',
+          format: 'markdown',
+          workflowId: 'fix',
+          user: 'Fix bug',
+          assistant: '```ts\nconst fixed = 42;\n```',
+          notice: '',
+          stats: {
+            onDevice: true,
+            firstTokenMs: 142,
+            totalMs: 600,
+            tokensPerSec: 28.4,
+            chunkCount: 2,
+          },
+          followUps: [{ id: 'tests', label: 'Generate tests', workflowId: 'tests' }],
+        },
+      ],
+      busy: false,
+      readiness: 'On device',
+      conversations: [
+        { id: 'conv-1', title: 'Fix bug', updatedAt: 200, turnCount: 1 },
+        { id: 'conv-2', title: 'Earlier chat', updatedAt: 100, turnCount: 1 },
+      ],
+      canInsertOrApply: true,
+    });
+
+    const followUpBtn = env.elements.turns.querySelector('button.followup-btn');
+    env.elements.turns.dispatch('click', { target: followUpBtn });
+    expect(followUpBtn?.disabled).toBe(true);
+    env.elements.turns.dispatch('click', { target: followUpBtn });
+    expect(env.posted.filter((m) => m['type'] === 'followUp')).toHaveLength(1);
+    expect(env.posted).toContainEqual({
+      type: 'followUp',
+      conversationId: 'conv-1',
+      actionId: 'tests',
+      workflowId: 'tests',
+      prompt: undefined,
+    });
+
+    // Conversation switcher & New / Delete buttons.
+    expect(env.elements.deleteChatBtn.hidden).toBe(false);
+    env.elements.conversationSelect.value = 'conv-2';
+    env.elements.conversationSelect.dispatch('change');
+    expect(env.posted).toContainEqual({ type: 'switchConversation', id: 'conv-2' });
+
+    env.elements.newChatBtn.dispatch('click');
+    expect(env.posted).toContainEqual({ type: 'newConversation' });
+
+    env.elements.deleteChatBtn.dispatch('click');
+    expect(env.posted).toContainEqual({ type: 'deleteConversation', id: 'conv-1' });
+
+    // Regenerating turn replaces existing DOM turn cleanly without duplicating.
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: 'app.ts',
+      turns: [
+        {
+          id: 't-1-regen',
+          format: 'markdown',
+          workflowId: 'fix',
+          user: 'Fix bug',
+          assistant: 'Regenerated answer',
+          notice: '',
+        },
+      ],
+      busy: false,
+      readiness: 'On device',
+      canInsertOrApply: false,
+    });
+    expect(env.elements.turns.querySelectorAll('.exchange')).toHaveLength(1);
+    expect(env.elements.turns.querySelector('.answer')?.innerHTML).toContain('Regenerated answer');
   });
 });

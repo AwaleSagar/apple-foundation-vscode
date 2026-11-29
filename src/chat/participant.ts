@@ -1,11 +1,11 @@
 import MarkdownIt from 'markdown-it';
 import * as vscode from 'vscode';
+import { ContextCollector } from '../context';
 import { readLimits } from '../core/config';
-import { prependHistory } from '../core/history';
 import type { NativeClient } from '../native/client';
-import { turnContext } from './context';
+import { type PromptLibraryService, WorkflowRegistry } from '../workflows';
+import { collectParticipantReferences } from './context';
 import { historyFromChatContext } from './historyFromVscode';
-import { buildMessages } from './prompts';
 
 interface FenceState {
   readonly char: '`' | '~';
@@ -15,6 +15,12 @@ interface FenceState {
 export interface MarkdownSanitizer {
   push(chunk: string): void;
   flush(): void;
+}
+
+export interface ChatParticipantDependencies {
+  readonly workflows?: WorkflowRegistry | undefined;
+  readonly contextCollector?: ContextCollector | undefined;
+  readonly promptLibrary?: PromptLibraryService | undefined;
 }
 
 const ASCII_PUNCTUATION = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
@@ -538,7 +544,7 @@ export function createMarkdownSanitizer(emit: (text: string) => void): MarkdownS
 }
 
 /**
- * Wraps a `/doc` reply in a backtick fence strictly longer than the longest
+ * Wraps a `/doc` or `/tests` reply in a backtick fence strictly longer than the longest
  * backtick run in `body` (at least 3), matching `fenceBlock` in `prompts.ts`.
  */
 export function fenceCodeReply(body: string, languageId?: string): string {
@@ -551,36 +557,131 @@ export function fenceCodeReply(body: string, languageId?: string): string {
   return `${fence}${lang}\n${body}\n${fence}`;
 }
 
-export function registerChatParticipant(client: NativeClient) {
+const BUFFERED_COMMANDS = new Set(['doc', 'commit', 'fix', 'review', 'tests', 'name']);
+
+async function resolveDeviceContext(
+  client: NativeClient,
+  token: vscode.CancellationToken,
+): Promise<{ readonly context: number; readonly exact: boolean }> {
+  if (typeof client.status !== 'function') {
+    return { context: 4096, exact: false };
+  }
+  try {
+    const status = await client.status(token);
+    return {
+      context: status.context > 0 ? status.context : 4096,
+      exact: Boolean(status.exact),
+    };
+  } catch (error) {
+    if (token.isCancellationRequested) throw error;
+    return { context: 4096, exact: false };
+  }
+}
+
+export function registerChatParticipant(
+  client: NativeClient,
+  deps: ChatParticipantDependencies = {},
+) {
+  const contextCollector = deps.contextCollector ?? new ContextCollector();
+  const workflows =
+    deps.workflows ??
+    new WorkflowRegistry(client, {
+      contextCollector,
+      promptLibrary: deps.promptLibrary,
+    });
+
   const participant = vscode.chat.createChatParticipant(
     'apple-foundation.chat',
     async (request, context, stream, token) => {
       try {
-        const turn = await turnContext(request.command, request.prompt);
-        if (!request.command && !turn.prompt.trim() && !turn.selection?.trim()) {
+        const command = request.command;
+        const spec = command ? workflows.get(command) : undefined;
+        const customEntry = !spec && command ? workflows.resolveCustomPrompt(command) : undefined;
+        const referenceItems = await collectParticipantReferences(request.references);
+        const requiredKinds = spec?.requiredContextKinds ?? customEntry?.contextKinds ?? [];
+
+        const snapshot = await contextCollector.collect({
+          enabledKinds: requiredKinds,
+          extraItems: referenceItems,
+          token,
+        });
+
+        const hasEnabledContent = snapshot.items.some(
+          (item) => item.enabled && item.content.trim() !== '',
+        );
+
+        if (
+          !command &&
+          !request.prompt.trim() &&
+          !snapshot.selectionText?.trim() &&
+          !hasEnabledContent
+        ) {
           return {
             errorDetails: { message: 'Enter a message or select code in an editor first.' },
           };
         }
-        const history = request.command ? [] : historyFromChatContext(context);
-        let doc = '';
+
+        const history = command ? [] : historyFromChatContext(context);
+        const deviceContext = await resolveDeviceContext(client, token);
+        const isStreaming = !spec || !BUFFERED_COMMANDS.has(spec.id);
         const sanitizer = createMarkdownSanitizer((text) => stream.markdown(text));
-        const isDoc = request.command === 'doc';
+        let reportedTrimmed = false;
+
         try {
-          await client.generate(
-            prependHistory(buildMessages(turn), history),
-            readLimits(),
-            token,
-            (text) => {
-              if (isDoc) doc += text;
-              else sanitizer.push(text);
+          const result = await workflows.run(
+            {
+              workflowId: spec?.id,
+              customEntry,
+              prompt: request.prompt,
+              snapshot,
+              extraItems: referenceItems,
+              history,
+              deviceContext,
+              limits: readLimits(),
+              onDelta: isStreaming ? (text) => sanitizer.push(text) : undefined,
+              onProgress: (message) => stream.progress(message),
+              onTrimmed: () => {
+                if (!reportedTrimmed) {
+                  reportedTrimmed = true;
+                  stream.progress('Trimmed earlier turns to fit this Mac\u2019s context window.');
+                }
+              },
             },
-            () => stream.progress('Trimmed earlier turns to fit this Mac’s context window.'),
+            token,
           );
+
+          if (!isStreaming) {
+            if (spec?.id === 'doc' || spec?.id === 'tests') {
+              if (result.text) {
+                stream.markdown(fenceCodeReply(result.text, snapshot.languageId));
+              }
+              if (spec.id === 'tests') {
+                stream.button({
+                  command: 'appleFoundation.generateTests',
+                  title: 'Open tests in new editor',
+                });
+              }
+            } else if (spec?.id === 'fix') {
+              if (result.text) {
+                stream.markdown(fenceCodeReply(result.text, snapshot.languageId));
+              }
+              if (snapshot.diagnosticCount > 0) {
+                stream.button({
+                  command: 'appleFoundation.fixDiagnostic',
+                  title: 'Preview fix as diff',
+                });
+              }
+            } else if (result.text) {
+              sanitizer.push(result.text);
+              sanitizer.flush();
+            }
+          }
         } finally {
-          if (isDoc && doc) stream.markdown(fenceCodeReply(doc, turn.languageId));
-          else sanitizer.flush();
+          if (isStreaming) {
+            sanitizer.flush();
+          }
         }
+
         return { metadata: { command: request.command } };
       } catch (error) {
         if (token.isCancellationRequested) return {};
@@ -594,12 +695,34 @@ export function registerChatParticipant(client: NativeClient) {
   participant.followupProvider = {
     provideFollowups(result) {
       if (result.errorDetails) return [];
-      return result.metadata?.['command'] === 'commit'
-        ? [{ prompt: '', command: 'commit', label: 'Regenerate commit message' }]
-        : [
+      const command = (result.metadata as { readonly command?: unknown } | undefined)?.command;
+      switch (command) {
+        case 'commit':
+          return [
+            { prompt: '', command: 'commit', label: 'Regenerate commit message' },
+            { prompt: '', command: 'review', label: 'Review staged changes' },
+          ];
+        case 'review':
+          return [{ prompt: '', command: 'commit', label: 'Draft commit message' }];
+        case 'explain-error':
+          return [{ prompt: '', command: 'fix', label: 'Propose fix' }];
+        case 'fix':
+          return [
+            { prompt: '', command: 'explain-error', label: 'Explain error' },
+            { prompt: '', command: 'tests', label: 'Generate unit tests' },
+          ];
+        case 'tests':
+          return [{ prompt: '', command: 'explain', label: 'Explain selection' }];
+        case 'name':
+          return [{ prompt: '', command: 'doc', label: 'Document selection' }];
+        case 'summarize':
+          return [{ prompt: '', command: 'tests', label: 'Generate unit tests' }];
+        default:
+          return [
             { prompt: '', command: 'explain', label: 'Explain the selection' },
             { prompt: '', command: 'doc', label: 'Document the selection' },
           ];
+      }
     },
   };
   return participant;

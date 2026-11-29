@@ -1,15 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-
-vi.mock('vscode', () => ({
-  Uri: {
-    joinPath: (base: { path: string }, ...segments: string[]) => ({
-      path: [base.path, ...segments].join('/'),
-      toString: () => `file://${[base.path, ...segments].join('/')}`,
-    }),
-  },
-}));
-
-import type * as vscode from 'vscode';
+import { describe, expect, it } from 'vitest';
+import * as vscode from 'vscode';
 import { chatView } from './chatView';
 
 function makeWebview() {
@@ -25,7 +15,7 @@ function makeWebview() {
 describe('chatView', () => {
   it('sets a strict CSP including base-uri none and form-action none', () => {
     const webview = makeWebview();
-    const root = { path: '/ext' } as unknown as vscode.Uri;
+    const root = vscode.Uri.file('/ext');
     const html = chatView(webview, root);
 
     const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
@@ -42,7 +32,7 @@ describe('chatView', () => {
 
   it('uses a fresh nonce per render and avoids inline handlers or styles', () => {
     const webview = makeWebview();
-    const root = { path: '/ext' } as unknown as vscode.Uri;
+    const root = vscode.Uri.file('/ext');
     const first = chatView(webview, root);
     const second = chatView(webview, root);
 
@@ -55,5 +45,28 @@ describe('chatView', () => {
     expect(first).not.toMatch(/\son[a-z]+=/i);
     expect(first).not.toMatch(/\sstyle=/i);
     expect(first).toContain('data-action="commit" disabled');
+  });
+
+  it('includes accessible controls for switcher, chips, budget meter, and slash command palette', () => {
+    const webview = makeWebview();
+    const root = vscode.Uri.file('/ext');
+    const html = chatView(webview, root);
+
+    expect(html).toContain('id="conversation-select"');
+    expect(html).toContain('id="new-chat"');
+    expect(html).toContain('id="delete-chat"');
+    expect(html).toContain('id="context-bar"');
+    expect(html).toContain('id="pin-context"');
+    expect(html).toContain('id="budget-meter"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('class="composer-wrap"');
+    expect(html).toContain('id="slash-menu"');
+    expect(html).toContain('role="listbox"');
+    expect(html).toContain('role="combobox"');
+    expect(html).toContain('aria-controls="slash-menu"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('data-action="fix" disabled');
+    expect(html).toContain('data-action="review" disabled');
+    expect(html).toContain('Type <kbd>/</kbd> for all commands.');
   });
 });
