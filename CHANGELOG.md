@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+### Minor Changes
+
+- [#6](https://github.com/AwaleSagar/apple-foundation-vscode/pull/6) [`946c82c`](https://github.com/AwaleSagar/apple-foundation-vscode/commit/946c82c0bc145a9415a9b00aa968745c04d901ea) Thanks [@AwaleSagar](https://github.com/AwaleSagar)! - Add everyday coding workflows across the Local Chat sidebar, editor, and `@apple` participant: interactive context chips and token budget meter, pinned context, bounded workspace conversation persistence with history switching and clearing, `/` command palette with custom and workspace-trusted `.localchat/prompts/*.md` prompts, code-block Copy/Insert/Apply diff actions, chunked map-reduce support for large diffs and files, diagnostic QuickFix actions, staged diff reviews, unit test generation, naming suggestions, and terminal output explanation via VS Code shell integration.
+
+### Patch Changes
+
+- [`60f9bc0`](https://github.com/AwaleSagar/apple-foundation-vscode/commit/60f9bc0a8213221641e4af19db8206088b261243) Thanks [@AwaleSagar](https://github.com/AwaleSagar)! - Keep inline edit drafts when switching files, preserve partial chat replies and indented code examples, and allow supported prompts regardless of the Mac’s region. Improve helper launch diagnostics, sidebar Markdown, draft recovery, and proposal handling.
+
 ## 0.4.0
 
 ### Minor Changes
