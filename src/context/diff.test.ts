@@ -116,4 +116,38 @@ describe('parseUnifiedDiffStats', () => {
     ]);
     expect(formatDiffSummary(1, 3, 2)).toBe('1 file changed, +3, -2');
   });
+
+  it('decodes git C-style quoted paths in one pass, including octal UTF-8', () => {
+    const diff = [
+      'diff --git "a/docs/caf\\303\\251 \\"menu\\".md" "b/docs/caf\\303\\251 \\"menu\\".md"',
+      '--- "a/docs/caf\\303\\251 \\"menu\\".md"',
+      '+++ "b/docs/caf\\303\\251 \\"menu\\".md"',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git "a/back\\\\tslash.ts" b/plain.ts',
+      'similarity index 90%',
+      'rename from "back\\\\tslash.ts"',
+      'rename to plain.ts',
+      'diff --git a/left.ts "b/right side.ts"',
+      'similarity index 90%',
+      'rename from left.ts',
+      'rename to "right side.ts"',
+    ].join('\n');
+    const paths = parseUnifiedDiffStats(diff).files.map((file) => [file.oldPath, file.path]);
+    expect(paths).toEqual([
+      [undefined, 'docs/café "menu".md'],
+      ['back\\tslash.ts', 'plain.ts'],
+      ['left.ts', 'right side.ts'],
+    ]);
+  });
+
+  it('parses hostile quoted headers in linear time', () => {
+    const hostile = `diff --git "${'\\!'.repeat(50_000)} "b/x.ts"\n@@ -1 +1 @@\n-a\n+b`;
+    const started = performance.now();
+    const stats = parseUnifiedDiffStats(hostile);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(stats.totalAdded).toBe(1);
+    expect(stats.totalDeleted).toBe(1);
+  });
 });

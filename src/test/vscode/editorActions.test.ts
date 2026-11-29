@@ -17,8 +17,10 @@ suite('editor actions and context integration', () => {
     assert.ok(extension);
     await extension.activate();
 
+    // Plain text keeps the built-in TypeScript server out of the request: on a cold
+    // runner it can still be starting and cancel the shared code action request.
     const doc = await vscode.workspace.openTextDocument({
-      language: 'typescript',
+      language: 'plaintext',
       content: 'const count: number = "not a number";\nexport { count };\n',
     });
     await vscode.window.showTextDocument(doc);
@@ -37,15 +39,23 @@ suite('editor actions and context integration', () => {
     collection.set(doc.uri, [warnDiag, errorDiag]);
 
     try {
-      const deadline = Date.now() + 4000;
+      const deadline = Date.now() + 10_000;
       let localActions: vscode.CodeAction[] = [];
       while (Date.now() < deadline) {
-        const all = await vscode.commands.executeCommand<vscode.CodeAction[]>(
-          'vscode.executeCodeActionProvider',
-          doc.uri,
-          new vscode.Range(0, 22, 0, 25),
-          vscode.CodeActionKind.QuickFix.value,
-        );
+        let all: vscode.CodeAction[];
+        try {
+          all = await vscode.commands.executeCommand<vscode.CodeAction[]>(
+            'vscode.executeCodeActionProvider',
+            doc.uri,
+            new vscode.Range(0, 22, 0, 25),
+            vscode.CodeActionKind.QuickFix.value,
+          );
+        } catch (error) {
+          // VS Code cancels in-flight provider requests while the editor settles.
+          if (!(error instanceof Error && error.message === 'Canceled')) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
         localActions = all.filter(
           (action) =>
             action.command?.command === FIX_DIAGNOSTIC_COMMAND ||

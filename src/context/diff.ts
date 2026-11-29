@@ -16,15 +16,68 @@ interface MutableFileEntry {
   isBinary: boolean;
 }
 
+const C_ESCAPES: Readonly<Record<string, number>> = {
+  a: 0x07,
+  b: 0x08,
+  t: 0x09,
+  n: 0x0a,
+  v: 0x0b,
+  f: 0x0c,
+  r: 0x0d,
+  '"': 0x22,
+  '\\': 0x5c,
+};
+const utf8 = new TextDecoder();
+
+/**
+ * Decode the body of a C-style quoted path as git writes it (`core.quotePath`):
+ * single-character escapes plus `\ooo` octal bytes that together form UTF-8.
+ * One left-to-right pass, so an escaped backslash is never unescaped twice.
+ */
+function decodeCQuoted(body: string): string {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < body.length; i += 1) {
+    const char = body[i] ?? '';
+    if (char !== '\\' || i + 1 >= body.length) {
+      bytes.push(...encoder.encode(char));
+      continue;
+    }
+    const next = body[i + 1] ?? '';
+    const octal = /^[0-3][0-7]{2}$/.exec(body.slice(i + 1, i + 4));
+    if (octal) {
+      bytes.push(Number.parseInt(octal[0], 8));
+      i += 3;
+    } else if (next in C_ESCAPES) {
+      bytes.push(C_ESCAPES[next] ?? 0);
+      i += 1;
+    } else {
+      bytes.push(0x5c);
+    }
+  }
+  return utf8.decode(new Uint8Array(bytes));
+}
+
+/**
+ * Return the index just past the closing quote of a quoted path that starts at
+ * `start`, or -1 when it is unterminated. Linear: each character is read once.
+ */
+function quotedEnd(text: string, start: number): number {
+  if (text[start] !== '"') return -1;
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === '\\') {
+      i += 1;
+    } else if (text[i] === '"') {
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\')
-      .replace(/\\t/g, '\t')
-      .replace(/\\n/g, '\n');
+  if (trimmed.length >= 2 && quotedEnd(trimmed, 0) === trimmed.length) {
+    return decodeCQuoted(trimmed.slice(1, -1));
   }
   return trimmed;
 }
@@ -35,28 +88,26 @@ function stripDiffPrefix(raw: string, prefix: 'a/' | 'b/'): string {
 }
 
 function parseDiffGitPaths(line: string): { oldPath: string; newPath: string } | undefined {
-  const rest = line.slice('diff --git '.length);
+  const rest = line.slice('diff --git '.length).trim();
   // Quoted paths can contain spaces, e.g. `"a/my file.ts" "b/my file.ts"`.
-  const quotedBoth = /^("(?:\\.|[^"])+")\s+("(?:\\.|[^"])+")\s*$/.exec(rest);
-  if (quotedBoth?.[1] && quotedBoth[2]) {
-    return {
-      oldPath: stripDiffPrefix(quotedBoth[1], 'a/'),
-      newPath: stripDiffPrefix(quotedBoth[2], 'b/'),
-    };
+  const leftEnd = quotedEnd(rest, 0);
+  if (leftEnd > 0) {
+    const right = rest.slice(leftEnd).trimStart();
+    if (right) {
+      return {
+        oldPath: stripDiffPrefix(rest.slice(0, leftEnd), 'a/'),
+        newPath: stripDiffPrefix(right, 'b/'),
+      };
+    }
   }
-  const leftQuoted = /^("(?:\\.|[^"])+")\s+(.+)$/.exec(rest);
-  if (leftQuoted?.[1] && leftQuoted[2]) {
-    return {
-      oldPath: stripDiffPrefix(leftQuoted[1], 'a/'),
-      newPath: stripDiffPrefix(leftQuoted[2], 'b/'),
-    };
-  }
-  const rightQuoted = /^(.+?)\s+("(?:\\.|[^"])+")\s*$/.exec(rest);
-  if (rightQuoted?.[1] && rightQuoted[2]) {
-    return {
-      oldPath: stripDiffPrefix(rightQuoted[1], 'a/'),
-      newPath: stripDiffPrefix(rightQuoted[2], 'b/'),
-    };
+  if (rest.endsWith('"')) {
+    const rightStart = rest.lastIndexOf(' "');
+    if (rightStart > 0 && quotedEnd(rest, rightStart + 1) === rest.length) {
+      return {
+        oldPath: stripDiffPrefix(rest.slice(0, rightStart), 'a/'),
+        newPath: stripDiffPrefix(rest.slice(rightStart + 1), 'b/'),
+      };
+    }
   }
   const bMarker = rest.indexOf(' b/');
   if (bMarker > 0) {
