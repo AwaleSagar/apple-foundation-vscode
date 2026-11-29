@@ -749,7 +749,12 @@ function render(state) {
   if (follow && !deferredPaint) conversation.scrollTop = conversation.scrollHeight;
 }
 
-window.addEventListener('message', ({ data }) => {
+// VS Code's webview host forwards extension messages with postMessage(message, window.origin),
+// so genuine messages always come from this frame's own origin. Ignore everything else.
+window.addEventListener('message', (event) => {
+  if (event.origin !== window.origin) return;
+  const { data } = event;
+  if (!data || typeof data.type !== 'string') return;
   if (data.type === 'focus') input.focus();
   if (data.type === 'state') render(data);
   if (data.type === 'selection') showSelection(data.file);

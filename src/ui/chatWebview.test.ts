@@ -3,6 +3,8 @@ import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const WEBVIEW_ORIGIN = 'vscode-webview://local-chat-test';
+
 function createHardenedMarkdown() {
   return new MarkdownIt('default', { html: false, linkify: false }).disable([
     'link',
@@ -421,6 +423,7 @@ describe('chat.js webview behavior', () => {
     };
 
     const fakeWindow = {
+      origin: WEBVIEW_ORIGIN,
       addEventListener: (type: string, listener: (event: Record<string, unknown>) => void) => {
         const list = windowListeners.get(type) ?? [];
         list.push(listener);
@@ -518,8 +521,8 @@ describe('chat.js webview behavior', () => {
           };
         }
       },
-      sendFromHost: (data: Record<string, unknown>) => {
-        for (const listener of windowListeners.get('message') ?? []) listener({ data });
+      sendFromHost: (data: Record<string, unknown>, origin = WEBVIEW_ORIGIN) => {
+        for (const listener of windowListeners.get('message') ?? []) listener({ data, origin });
       },
       dispatchDoc: (type: string, event: Record<string, unknown> = {}) => {
         for (const listener of docListeners.get(type) ?? []) listener(event);
@@ -531,6 +534,26 @@ describe('chat.js webview behavior', () => {
       },
     };
   }
+
+  it('ignores messages that do not come from the webview host origin', async () => {
+    const env = await mountWebview();
+    const state = {
+      type: 'state',
+      conversationId: 'conv-1',
+      draft: '',
+      selectedFile: undefined,
+      turns: [{ user: 'Hi', assistant: 'Hello from the host', notice: '', format: 'markdown' }],
+      busy: false,
+      readiness: 'On device',
+    };
+
+    env.sendFromHost(state, 'https://attacker.example');
+    env.sendFromHost({ ...state, turns: [] }, 'null');
+    expect(env.elements.turns.querySelector('.answer')).toBeNull();
+
+    env.sendFromHost(state);
+    expect(env.elements.turns.querySelector('.answer')?.innerHTML).toContain('Hello from the host');
+  });
 
   it('debounces draft saves, avoids empty draft overwrite on submit, and restores rejected drafts', async () => {
     const env = await mountWebview();
