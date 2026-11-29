@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+### Patch Changes
+
+- [#7](https://github.com/AwaleSagar/apple-foundation-vscode/pull/7) [`216d30e`](https://github.com/AwaleSagar/apple-foundation-vscode/commit/216d30e36cfd08011ccb01537c173f7aa28da128) Thanks [@AwaleSagar](https://github.com/AwaleSagar)! - Ignore sidebar messages that do not come from the VS Code webview host.
+
 ## 0.5.0
 
 ### Minor Changes
