@@ -52,7 +52,7 @@
     },
     "untrustedWorkspaces": {
       "supported": true,
-      "description": "Local inference uses the bundled helper."
+      "description": "Local inference uses the bundled helper. Workspace prompt files and workspace prompt settings stay disabled until the workspace is trusted."
     }
   },
   "activationEvents": [
@@ -98,6 +98,30 @@
           {
             "name": "commit",
             "description": "%participant.commit.description%"
+          },
+          {
+            "name": "fix",
+            "description": "%participant.fix.description%"
+          },
+          {
+            "name": "review",
+            "description": "%participant.review.description%"
+          },
+          {
+            "name": "tests",
+            "description": "%participant.tests.description%"
+          },
+          {
+            "name": "name",
+            "description": "%participant.name.description%"
+          },
+          {
+            "name": "explain-error",
+            "description": "%participant.explainError.description%"
+          },
+          {
+            "name": "summarize",
+            "description": "%participant.summarize.description%"
           }
         ]
       }
@@ -204,6 +228,63 @@
         "title": "%command.cancelInlineEdit.title%",
         "category": "%category%",
         "icon": "$(close)"
+      },
+      {
+        "command": "appleFoundation.fixDiagnostic",
+        "title": "%command.fixDiagnostic.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.explainError",
+        "title": "%command.explainError.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.reviewStaged",
+        "title": "%command.reviewStaged.title%",
+        "category": "%category%",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "appleFoundation.generateTests",
+        "title": "%command.generateTests.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.suggestNames",
+        "title": "%command.suggestNames.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.summarizeFile",
+        "title": "%command.summarizeFile.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.explainTerminalOutput",
+        "title": "%command.explainTerminalOutput.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.runPrompt",
+        "title": "%command.runPrompt.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.pinContext",
+        "title": "%command.pinContext.title%",
+        "category": "%category%"
+      },
+      {
+        "command": "appleFoundation.clearHistory",
+        "title": "%command.clearHistory.title%",
+        "category": "%category%"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "appleFoundation.editorSubmenu",
+        "label": "%submenu.editor.title%"
       }
     ],
     "walkthroughs": [
@@ -270,6 +351,69 @@
           "scope": "language-overridable",
           "restricted": true,
           "description": "%config.inlineCompletions.description%"
+        },
+        "appleFoundation.prompts": {
+          "type": "array",
+          "default": [],
+          "restricted": true,
+          "markdownDescription": "%config.prompts.description%",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "prompt"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$",
+                "description": "%config.prompts.name.description%"
+              },
+              "title": {
+                "type": "string",
+                "description": "%config.prompts.title.description%"
+              },
+              "description": {
+                "type": "string",
+                "description": "%config.prompts.description.description%"
+              },
+              "prompt": {
+                "type": "string",
+                "description": "%config.prompts.prompt.description%"
+              },
+              "systemPrompt": {
+                "type": "string",
+                "description": "%config.prompts.systemPrompt.description%"
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "markdown",
+                  "code",
+                  "text"
+                ],
+                "default": "markdown",
+                "description": "%config.prompts.format.description%"
+              },
+              "context": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "selection",
+                    "excerpt",
+                    "outline",
+                    "diagnostics",
+                    "stagedDiff",
+                    "unstagedDiff",
+                    "terminal",
+                    "file"
+                  ]
+                },
+                "description": "%config.prompts.context.description%"
+              }
+            }
+          }
         }
       }
     },
@@ -309,16 +453,61 @@
           "group": "appleLocal@1"
         },
         {
+          "command": "appleFoundation.fixDiagnostic",
+          "when": "!editorReadonly && !isInDiffEditor && appleFoundation.editorHasDiagnostic",
+          "group": "appleLocal@2"
+        },
+        {
+          "command": "appleFoundation.explainError",
+          "when": "appleFoundation.editorHasDiagnostic",
+          "group": "appleLocal@3"
+        },
+        {
+          "submenu": "appleFoundation.editorSubmenu",
+          "group": "appleLocal@9"
+        }
+      ],
+      "appleFoundation.editorSubmenu": [
+        {
+          "command": "appleFoundation.generateTests",
+          "when": "!isInDiffEditor",
+          "group": "1_generate@1"
+        },
+        {
+          "command": "appleFoundation.suggestNames",
+          "group": "1_generate@2"
+        },
+        {
+          "command": "appleFoundation.summarizeFile",
+          "group": "1_generate@3"
+        },
+        {
           "command": "appleFoundation.useReference",
           "when": "editorHasSelection",
-          "group": "appleLocal@2"
+          "group": "2_context@1"
+        },
+        {
+          "command": "appleFoundation.runPrompt",
+          "group": "3_prompts@1"
         }
       ],
       "scm/title": [
         {
           "command": "appleFoundation.draftCommit",
           "when": "scmProvider == git",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "appleFoundation.reviewStaged",
+          "when": "scmProvider == git",
+          "group": "navigation@2"
+        }
+      ],
+      "terminal/context": [
+        {
+          "command": "appleFoundation.explainTerminalOutput",
+          "when": "appleFoundation.hasTerminalOutput",
+          "group": "navigation@1"
         }
       ],
       "view/title": [
@@ -336,6 +525,11 @@
           "command": "appleFoundation.showLogs",
           "when": "view == appleFoundation.localChat",
           "group": "1_model@2"
+        },
+        {
+          "command": "appleFoundation.clearHistory",
+          "when": "view == appleFoundation.localChat",
+          "group": "2_history@1"
         }
       ],
       "editor/title": [
@@ -351,6 +545,38 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "appleFoundation.explainSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "appleFoundation.documentSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "appleFoundation.editInline",
+          "when": "editorIsOpen && !activeEditorIsReadonly && !editorReadonly && !editorHasMultipleSelections && !isInDiffEditor && !commentEditorFocused"
+        },
+        {
+          "command": "appleFoundation.fixDiagnostic",
+          "when": "editorIsOpen && !activeEditorIsReadonly && !editorReadonly && !isInDiffEditor && appleFoundation.editorHasDiagnostic"
+        },
+        {
+          "command": "appleFoundation.generateTests",
+          "when": "editorIsOpen && !isInDiffEditor"
+        },
+        {
+          "command": "appleFoundation.suggestNames",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "appleFoundation.summarizeFile",
+          "when": "editorIsOpen"
+        },
+        {
+          "command": "appleFoundation.explainTerminalOutput",
+          "when": "terminalHasBeenCreated"
+        },
         {
           "command": "appleFoundation.applyImplementation",
           "when": "isInDiffEditor && resourceScheme == apple-foundation-proposal"

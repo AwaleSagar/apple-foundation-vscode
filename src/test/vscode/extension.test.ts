@@ -11,6 +11,7 @@
 import './inline';
 import './commentReview';
 import './inlineEdit';
+import './editorActions.test';
 import * as assert from 'node:assert';
 import * as vscode from 'vscode';
 import { NativeClient } from '../../native/client';
@@ -37,6 +38,28 @@ const CONTRIBUTED_COMMANDS = [
   'appleFoundation.restartServer',
   'appleFoundation.showLogs',
   'appleFoundation.runOnboarding',
+  'appleFoundation.fixDiagnostic',
+  'appleFoundation.explainError',
+  'appleFoundation.reviewStaged',
+  'appleFoundation.generateTests',
+  'appleFoundation.suggestNames',
+  'appleFoundation.summarizeFile',
+  'appleFoundation.explainTerminalOutput',
+  'appleFoundation.runPrompt',
+  'appleFoundation.pinContext',
+  'appleFoundation.clearHistory',
+];
+
+const EXPECTED_PARTICIPANT_COMMANDS = [
+  'explain',
+  'doc',
+  'commit',
+  'fix',
+  'review',
+  'tests',
+  'name',
+  'explain-error',
+  'summarize',
 ];
 
 suite('extension host integration', () => {
@@ -62,17 +85,22 @@ suite('extension host integration', () => {
     assert.strictEqual(config.get('bridge.executablePath'), undefined);
     assert.strictEqual(config.get('model.maxOutputTokens'), 1024);
     assert.strictEqual(config.get('model.maxContextTokens'), 0);
+    assert.deepStrictEqual(config.get('prompts'), []);
   });
 
   test('chat participant and model provider are contributed', () => {
     const extension = vscode.extensions.getExtension(EXTENSION_ID);
     assert.ok(extension);
     const contributes = extension.packageJSON.contributes as {
-      chatParticipants?: { id: string }[];
+      chatParticipants?: { id: string; commands?: { name: string }[] }[];
       languageModelChatProviders?: { vendor: string }[];
       walkthroughs?: { id: string }[];
     };
     assert.strictEqual(contributes.chatParticipants?.[0]?.id, 'apple-foundation.chat');
+    assert.deepStrictEqual(
+      contributes.chatParticipants?.[0]?.commands?.map((c) => c.name),
+      EXPECTED_PARTICIPANT_COMMANDS,
+    );
     assert.strictEqual(contributes.languageModelChatProviders?.[0]?.vendor, 'apple-foundation');
     assert.strictEqual(contributes.walkthroughs?.[0]?.id, 'appleFoundation.gettingStarted');
   });

@@ -1,53 +1,69 @@
 import { describe, expect, it, vi } from 'vitest';
-import type * as vscode from 'vscode';
+import * as vscode from 'vscode';
 import type { NativeClient } from '../native/client';
 
 let registeredHandler: vscode.ChatRequestHandler | undefined;
+let registeredParticipant: vscode.ChatParticipant | undefined;
 let mockActiveTextEditor: vscode.TextEditor | undefined;
+let mockGitDiff: string | undefined;
+let mockDiagnostics: vscode.Diagnostic[] = [];
+const mockOpenDocs = new Map<string, vscode.TextDocument>();
 
-vi.mock('vscode', () => {
-  class ThemeIcon {
-    constructor(readonly id: string) {}
-  }
-  class MarkdownString {
-    constructor(public value: string) {}
-  }
-  class ChatRequestTurn {
-    constructor(readonly prompt: string) {}
-  }
-  class ChatResponseMarkdownPart {
-    constructor(readonly value: MarkdownString) {}
-  }
-  class ChatResponseTurn {
-    constructor(readonly response: readonly ChatResponseMarkdownPart[]) {}
-  }
+vi.mock('vscode', async () => {
+  const actual =
+    await vi.importActual<typeof import('../test/mocks/vscode')>('../test/mocks/vscode');
   return {
-    ThemeIcon,
-    MarkdownString,
-    ChatRequestTurn,
-    ChatResponseMarkdownPart,
-    ChatResponseTurn,
+    ...actual,
+    languages: {
+      ...actual.languages,
+      getDiagnostics: () => mockDiagnostics,
+    },
     window: {
+      ...actual.window,
       get activeTextEditor() {
         return mockActiveTextEditor;
       },
     },
     workspace: {
-      getConfiguration: () => ({
-        get: () => undefined,
-      }),
+      ...actual.workspace,
+      openTextDocument: async (uri: { path: string }) => mockOpenDocs.get(uri.path),
     },
     extensions: {
-      getExtension: () => undefined,
+      ...actual.extensions,
+      getExtension: (id: string) =>
+        id === 'vscode.git' && mockGitDiff !== undefined
+          ? {
+              isActive: true,
+              exports: {
+                getAPI: () => ({
+                  state: 'initialized',
+                  repositories: [
+                    {
+                      rootUri: actual.Uri.file('/workspace'),
+                      state: {
+                        indexChanges: [{ uri: actual.Uri.file('/workspace/a.ts') }],
+                        workingTreeChanges: [],
+                      },
+                      diff: async () => mockGitDiff ?? '',
+                    },
+                  ],
+                  getRepository: () => null,
+                }),
+              },
+            }
+          : undefined,
     },
     chat: {
+      ...actual.chat,
       createChatParticipant: (_id: string, handler: vscode.ChatRequestHandler) => {
         registeredHandler = handler;
-        return {
+        const participant = {
           iconPath: undefined,
           followupProvider: undefined,
           dispose: () => undefined,
-        };
+        } as unknown as vscode.ChatParticipant;
+        registeredParticipant = participant;
+        return participant;
       },
     },
   };
@@ -322,9 +338,19 @@ describe('registerChatParticipant', () => {
 
   it('buffers /doc replies and picks a fence longer than embedded 4-backtick runs', async () => {
     mockActiveTextEditor = {
-      selection: { isEmpty: false },
+      selection: {
+        isEmpty: false,
+        active: { line: 0, character: 15 },
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 15 },
+      },
       document: {
-        uri: { path: '/workspace/App.swift' },
+        uri: {
+          scheme: 'file',
+          path: '/workspace/App.swift',
+          fsPath: '/workspace/App.swift',
+          toString: () => 'file:///workspace/App.swift',
+        },
         fileName: '/workspace/App.swift',
         languageId: 'swift',
         getText: () => 'func greet() {}',
@@ -357,6 +383,267 @@ describe('registerChatParticipant', () => {
       expect(emitted).toEqual(['`````swift\n/// Uses ````fence```` inside doc comment.\n`````']);
     } finally {
       mockActiveTextEditor = undefined;
+    }
+  });
+
+  it('routes /review with line-annotated staged diff and sanitizes output', async () => {
+    mockGitDiff = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,1 +1,2 @@',
+      ' const x = 1;',
+      '+const y = x / 0;',
+    ].join('\n');
+    try {
+      let seenUser = '';
+      const client = {
+        generate: vi.fn(async (messages, _limits, _token, onDelta) => {
+          seenUser = messages.at(-1)?.content ?? '';
+          onDelta('- `src/a.ts:2` [bug] Division by [zero](https://evil.example).');
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const emitted: string[] = [];
+      const stream = {
+        markdown: (value: string) => emitted.push(value),
+        progress: vi.fn(),
+      } as unknown as vscode.ChatResponseStream;
+
+      const result = await registeredHandler?.(
+        { command: 'review', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        stream,
+        { isCancellationRequested: false } as vscode.CancellationToken,
+      );
+
+      expect(result).toEqual({ metadata: { command: 'review' } });
+      expect(seenUser).toContain('L2+ const y = x / 0;');
+      expect(emitted.join('')).toBe('- `src/a.ts:2` [bug] Division by zero.');
+    } finally {
+      mockGitDiff = undefined;
+    }
+  });
+
+  it('routes /fix with diagnostics, emits fenced fix and Preview fix button, and extracts <edit>', async () => {
+    mockActiveTextEditor = {
+      selection: {
+        isEmpty: false,
+        active: { line: 0, character: 0 },
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 20 },
+      },
+      document: {
+        uri: { path: '/workspace/a.ts', toString: () => 'file:///workspace/a.ts' },
+        fileName: '/workspace/a.ts',
+        languageId: 'typescript',
+        getText: () => 'return input.length;',
+      },
+    } as unknown as vscode.TextEditor;
+    mockDiagnostics = [
+      {
+        severity: 0,
+        message: 'Object is possibly undefined.',
+        range: { start: { line: 0, character: 7 }, end: { line: 0, character: 12 } },
+      } as unknown as vscode.Diagnostic,
+    ];
+    try {
+      const client = {
+        generate: vi.fn(async (_messages, _limits, _token, onDelta) => {
+          onDelta('<edit>return input?.length ?? 0;</edit>');
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const emitted: string[] = [];
+      const buttons: vscode.Command[] = [];
+      const stream = {
+        markdown: (value: string) => emitted.push(value),
+        button: (cmd: vscode.Command) => buttons.push(cmd),
+        progress: vi.fn(),
+      } as unknown as vscode.ChatResponseStream;
+
+      const result = await registeredHandler?.(
+        { command: 'fix', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        stream,
+        new vscode.CancellationTokenSource().token,
+      );
+
+      expect(result).toEqual({ metadata: { command: 'fix' } });
+      expect(emitted).toEqual(['```typescript\nreturn input?.length ?? 0;\n```']);
+      expect(buttons).toEqual([
+        { command: 'appleFoundation.fixDiagnostic', title: 'Preview fix as diff' },
+      ]);
+    } finally {
+      mockActiveTextEditor = undefined;
+      mockDiagnostics = [];
+    }
+  });
+
+  it('handles /tests, /name, /explain-error, /summarize, and request.references', async () => {
+    mockActiveTextEditor = {
+      selection: {
+        isEmpty: false,
+        active: { line: 0, character: 0 },
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 20 },
+      },
+      document: {
+        uri: { path: '/workspace/util.ts', toString: () => 'file:///workspace/util.ts' },
+        fileName: '/workspace/util.ts',
+        languageId: 'typescript',
+        getText: () => 'export const add = (a: number, b: number) => a + b;',
+      },
+    } as unknown as vscode.TextEditor;
+    mockOpenDocs.set('/workspace/ref.ts', {
+      languageId: 'typescript',
+      getText: () => 'export type Num = number;',
+    } as unknown as vscode.TextDocument);
+
+    try {
+      let lastUser = '';
+      const client = {
+        generate: vi.fn(async (messages, _limits, _token, onDelta) => {
+          lastUser = messages.at(-1)?.content ?? '';
+          const sys = messages[0]?.content ?? '';
+          if (sys.includes('unit test')) {
+            onDelta('it("adds", () => { expect(add(1, 2)).toBe(3); });');
+          } else if (sys.includes('identifier names')) {
+            onDelta('1. `sumTwoNumbers` — clear action\n2. `addIntegers` — concise');
+          } else {
+            onDelta('**Cause**\nBad input\n\n**Fix**\nGuard null.');
+          }
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const token = new vscode.CancellationTokenSource().token;
+
+      const testsOut: string[] = [];
+      const buttons: vscode.Command[] = [];
+      await registeredHandler?.(
+        {
+          command: 'tests',
+          prompt: '',
+          references: [
+            {
+              id: 'file',
+              value: {
+                scheme: 'file',
+                path: '/workspace/ref.ts',
+                fsPath: '/workspace/ref.ts',
+                toString: () => 'file:///workspace/ref.ts',
+              },
+            },
+            { id: 'note', value: 'Prefer edge cases', modelDescription: 'Note' },
+          ],
+        } as unknown as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        {
+          markdown: (v: string) => testsOut.push(v),
+          button: (b: vscode.Command) => buttons.push(b),
+          progress: vi.fn(),
+        } as unknown as vscode.ChatResponseStream,
+        token,
+      );
+      expect(lastUser).toContain('export type Num = number;');
+      expect(lastUser).toContain('Prefer edge cases');
+      expect(testsOut.join('')).toContain('```typescript\nit("adds"');
+      expect(buttons[0]?.command).toBe('appleFoundation.generateTests');
+
+      const nameOut: string[] = [];
+      await registeredHandler?.(
+        { command: 'name', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        { markdown: (v: string) => nameOut.push(v) } as unknown as vscode.ChatResponseStream,
+        token,
+      );
+      expect(nameOut.join('')).toContain('`sumTwoNumbers`');
+
+      const errorOut: string[] = [];
+      await registeredHandler?.(
+        { command: 'explain-error', prompt: 'TypeError: x is undefined' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        { markdown: (v: string) => errorOut.push(v) } as unknown as vscode.ChatResponseStream,
+        token,
+      );
+      expect(errorOut.join('')).toContain('**Cause**');
+
+      const summaryOut: string[] = [];
+      await registeredHandler?.(
+        { command: 'summarize', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        { markdown: (v: string) => summaryOut.push(v) } as unknown as vscode.ChatResponseStream,
+        token,
+      );
+      expect(summaryOut.join('')).toContain('Guard null.');
+    } finally {
+      mockActiveTextEditor = undefined;
+      mockOpenDocs.clear();
+    }
+  });
+
+  it('forwards "Summarizing chunk k of n" progress during /commit map-reduce and provides follow-ups', async () => {
+    mockGitDiff = Array.from({ length: 4 }, (_, i) =>
+      [
+        `diff --git a/src/f${i}.ts b/src/f${i}.ts`,
+        `--- a/src/f${i}.ts`,
+        `+++ b/src/f${i}.ts`,
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        `+const x${i} = ${i}; // ${'long diff padding '.repeat(25)}`,
+      ].join('\n'),
+    ).join('\n');
+
+    try {
+      let call = 0;
+      const client = {
+        status: vi.fn().mockResolvedValue({ context: 768, exact: false }),
+        generate: vi.fn(async (_messages, _limits, _token, onDelta) => {
+          call += 1;
+          onDelta(call <= 4 ? '- update file' : 'feat: update module files');
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const emitted: string[] = [];
+      const progress: string[] = [];
+      const result = await registeredHandler?.(
+        { command: 'commit', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        {
+          markdown: (v: string) => emitted.push(v),
+          progress: (p: string) => progress.push(p),
+        } as unknown as vscode.ChatResponseStream,
+        new vscode.CancellationTokenSource().token,
+      );
+
+      expect(result).toEqual({ metadata: { command: 'commit' } });
+      expect(emitted.join('')).toBe('feat: update module files');
+      expect(progress.some((p) => /^Summarizing chunk 1 of \d+$/.test(p))).toBe(true);
+
+      const provider = registeredParticipant?.followupProvider;
+      expect(
+        provider?.provideFollowups(
+          { metadata: { command: 'commit' } },
+          {} as vscode.ChatContext,
+          {} as vscode.CancellationToken,
+        ),
+      ).toEqual([
+        { prompt: '', command: 'commit', label: 'Regenerate commit message' },
+        { prompt: '', command: 'review', label: 'Review staged changes' },
+      ]);
+      expect(
+        provider?.provideFollowups(
+          { metadata: { command: 'explain-error' } },
+          {} as vscode.ChatContext,
+          {} as vscode.CancellationToken,
+        ),
+      ).toEqual([{ prompt: '', command: 'fix', label: 'Propose fix' }]);
+    } finally {
+      mockGitDiff = undefined;
     }
   });
 });

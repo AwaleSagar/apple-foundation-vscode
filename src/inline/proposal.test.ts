@@ -17,7 +17,12 @@ const state = {
   activeTab: undefined as vscode.Tab | undefined,
   allTabGroups: [] as { tabs: vscode.Tab[] }[],
   closedTabs: [] as vscode.Tab[][],
+  infoMessages: [] as string[],
   warnings: [] as string[],
+  diffCalls: [] as unknown[][],
+  openTextDocumentImpl: undefined as
+    | ((uri: { scheme: string; path: string }) => Promise<unknown>)
+    | undefined,
   contextKeys: new Map<string, unknown>(),
   activeTextEditor: undefined as vscode.TextEditor | undefined,
   showTextDocumentImpl: undefined as
@@ -45,7 +50,10 @@ function resetMockState() {
   state.activeTab = undefined;
   state.allTabGroups = [];
   state.closedTabs = [];
+  state.infoMessages = [];
   state.warnings = [];
+  state.diffCalls = [];
+  state.openTextDocumentImpl = undefined;
   state.contextKeys.clear();
   state.activeTextEditor = undefined;
   state.showTextDocumentImpl = undefined;
@@ -128,10 +136,13 @@ vi.mock('vscode', () => {
         state.contentProvider = provider;
         return new Disposable(() => undefined);
       },
-      openTextDocument: async (uri: Uri) => ({
-        uri,
-        languageId: 'typescript',
-      }),
+      openTextDocument: async (uri: Uri) => {
+        if (state.openTextDocumentImpl) return state.openTextDocumentImpl(uri);
+        return {
+          uri,
+          languageId: 'typescript',
+        };
+      },
       getConfiguration: () => ({
         get: (_key: string, defaultValue?: unknown) => defaultValue,
       }),
@@ -156,6 +167,8 @@ vi.mock('vscode', () => {
       executeCommand: async (id: string, ...args: unknown[]) => {
         if (id === 'setContext') {
           state.contextKeys.set(String(args[0]), args[1]);
+        } else if (id === 'vscode.diff') {
+          state.diffCalls.push(args);
         }
         return undefined;
       },
@@ -168,7 +181,10 @@ vi.mock('vscode', () => {
         state.activeEditorListeners.push(listener);
         return new Disposable(() => undefined);
       },
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (message: string) => {
+        state.infoMessages.push(message);
+        return undefined;
+      },
       showWarningMessage: async (message: string) => {
         state.warnings.push(message);
         return undefined;
@@ -247,14 +263,23 @@ import { registerInlineEditor } from './edit';
 import { EXPIRED_PROPOSAL_MESSAGE, ProposalReview, proposalScheme } from './proposal';
 
 function createMockDocument(path: string, text = 'const a = 1;\n') {
+  const offsetAt = (pos: { line: number; character: number }) => {
+    const lines = text.split('\n');
+    let offset = 0;
+    for (let i = 0; i < pos.line && i < lines.length; i++) {
+      offset += (lines[i]?.length ?? 0) + 1;
+    }
+    return offset + pos.character;
+  };
   const doc = {
     uri: vscodeMock.Uri.from({ scheme: 'file', path }),
     fileName: path,
     languageId: 'typescript',
     version: 1,
     isClosed: false,
-    getText: () => text,
-    offsetAt: (pos: { line: number; character: number }) => pos.character,
+    getText: (range?: vscode.Range) =>
+      range ? text.slice(offsetAt(range.start), offsetAt(range.end)) : text,
+    offsetAt,
   };
   return doc as unknown as vscode.TextDocument & { version: number; isClosed: boolean };
 }
@@ -374,6 +399,92 @@ describe('ProposalReview', () => {
     const applyCmd = state.commands.get('appleFoundation.applyImplementation');
     expect(await applyCmd?.()).toBe(false);
     expect(state.warnings).toHaveLength(1);
+
+    review.dispose();
+  });
+
+  it('preview() opens a diff for direct text and exposes spliced preview content', async () => {
+    const doc = createMockDocument('/workspace/demo.ts', 'const x = 1;\n');
+    const review = new ProposalReview({
+      status: async () => ({ context: 4096, exact: true, reason: undefined }),
+    });
+
+    const range = new vscodeMock.Range(0, 10, 0, 11);
+    const uri = await review.preview(
+      { document: doc, version: doc.version, range },
+      '42',
+      'Apply chat snippet',
+    );
+    expect(uri).toBeDefined();
+    expect(uri?.scheme).toBe(proposalScheme);
+    expect(state.diffCalls).toHaveLength(1);
+    expect(state.diffCalls[0]?.[2]).toBe('demo.ts · Apply chat snippet');
+    if (uri) {
+      expect(
+        state.contentProvider?.provideTextDocumentContent(uri, {} as vscode.CancellationToken),
+      ).toBe('const x = 42;\n');
+    }
+
+    review.dispose();
+  });
+
+  it('preview() informs and returns undefined when replacement matches source', async () => {
+    const doc = createMockDocument('/workspace/demo.ts', 'const x = 1;\n');
+    const review = new ProposalReview({
+      status: async () => ({ context: 4096, exact: true, reason: undefined }),
+    });
+
+    const range = new vscodeMock.Range(0, 10, 0, 11);
+    const uri = await review.preview(
+      { document: doc, version: doc.version, range },
+      '1',
+      'Apply chat snippet',
+    );
+    expect(uri).toBeUndefined();
+    expect(state.infoMessages).toEqual(['The proposed edit matches the source.']);
+    expect(state.diffCalls).toHaveLength(0);
+
+    review.dispose();
+  });
+
+  it('preview() warns on stale targets or non-cancellation errors and suppresses Cancelled.', async () => {
+    const doc = createMockDocument('/workspace/demo.ts', 'const x = 1;\n');
+    const review = new ProposalReview({
+      status: async () => ({ context: 4096, exact: true, reason: undefined }),
+    });
+    const range = new vscodeMock.Range(0, 10, 0, 11);
+
+    const stale = await review.preview(
+      { document: doc, version: doc.version + 1, range },
+      '2',
+      'Stale target',
+    );
+    expect(stale).toBeUndefined();
+    expect(state.warnings).toEqual(['The source changed. Generate a new proposal.']);
+
+    state.warnings = [];
+    state.openTextDocumentImpl = async () => {
+      throw new Error('Diff view failed');
+    };
+    const failed = await review.preview(
+      { document: doc, version: doc.version, range },
+      '2',
+      'Failing diff',
+    );
+    expect(failed).toBeUndefined();
+    expect(state.warnings).toEqual(['Diff view failed']);
+
+    state.warnings = [];
+    state.openTextDocumentImpl = async () => {
+      throw new Error('Cancelled.');
+    };
+    const cancelled = await review.preview(
+      { document: doc, version: doc.version, range },
+      '2',
+      'Cancelled diff',
+    );
+    expect(cancelled).toBeUndefined();
+    expect(state.warnings).toEqual([]);
 
     review.dispose();
   });

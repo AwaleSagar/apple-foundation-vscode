@@ -116,27 +116,48 @@ export class ProposalReview {
           checkVersion(target);
           const text = await generateText({ context: status.context, exact: status.exact }, token);
           if (token.isCancellationRequested) return;
-          checkVersion(target);
-          if (target.document.getText(target.range) === text) {
-            void vscode.window.showInformationMessage('The proposed edit matches the source.');
-            return;
-          }
-          return this.show(target, text, label, token);
+          return await this.showIfChanged(target, text, label, token);
         },
       );
     } catch (error) {
-      if (!(error instanceof Error && error.message === 'Cancelled.'))
-        void vscode.window.showWarningMessage(
-          error instanceof Error ? error.message : String(error),
-        );
+      return this.handleError(error);
     }
+  }
+
+  async preview(target: EditTarget, text: string, label: string): Promise<vscode.Uri | undefined> {
+    try {
+      return await this.showIfChanged(target, text, label);
+    } catch (error) {
+      return this.handleError(error);
+    }
+  }
+
+  private async showIfChanged(
+    target: EditTarget,
+    text: string,
+    label: string,
+    token?: vscode.CancellationToken,
+  ): Promise<vscode.Uri | undefined> {
+    checkVersion(target);
+    if (target.document.getText(target.range) === text) {
+      void vscode.window.showInformationMessage('The proposed edit matches the source.');
+      return undefined;
+    }
+    return this.show(target, text, label, token);
+  }
+
+  private handleError(error: unknown): undefined {
+    if (!(error instanceof Error && error.message === 'Cancelled.')) {
+      void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
+    }
+    return undefined;
   }
 
   private async show(
     target: EditTarget,
     text: string,
     label: string,
-    token: vscode.CancellationToken,
+    token?: vscode.CancellationToken,
   ) {
     const { document, range } = target;
     const original = document.getText();
@@ -155,7 +176,7 @@ export class ProposalReview {
       if (content.languageId !== document.languageId)
         await vscode.languages.setTextDocumentLanguage(content, document.languageId);
       checkVersion(target);
-      if (token.isCancellationRequested) {
+      if (token?.isCancellationRequested) {
         this.proposals.delete(uri.toString());
         return;
       }
