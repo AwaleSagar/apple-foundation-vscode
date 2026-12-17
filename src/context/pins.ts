@@ -236,7 +236,16 @@ async function readFileSlice(
   range: LineRange | undefined,
   logger: HelperLogger | undefined,
   onWarning?: (warning: string) => void,
-): Promise<{ content: string; languageId?: string | undefined; truncated: boolean } | undefined> {
+): Promise<
+  | {
+      content: string;
+      languageId?: string | undefined;
+      truncated: boolean;
+      originalBytes: number;
+      includedBytes: number;
+    }
+  | undefined
+> {
   let fullText: string | undefined;
   let languageId: string | undefined;
 
@@ -264,11 +273,15 @@ async function readFileSlice(
     sliced = lines.slice(startIdx, endIdx).join('\n');
   }
 
+  const originalBytes = utf8ByteLength(sliced);
   const bounded = truncateUtf8Bytes(sliced, MAX_PINNED_FILE_BYTES);
+  const includedBytes = utf8ByteLength(bounded.text);
   return {
     content: bounded.truncated ? `${bounded.text}\n[… truncated at 32 KiB …]` : bounded.text,
     ...(languageId !== undefined ? { languageId } : {}),
     truncated: bounded.truncated,
+    originalBytes,
+    includedBytes,
   };
 }
 
@@ -571,7 +584,7 @@ export class PinnedContextStore {
           kind: 'file',
           source: 'pinned',
           label: descriptor.label,
-          detail: filePath,
+          detail: fileData.truncated ? `${filePath} (truncated)` : filePath,
           content: fileData.content,
           ...(languageId !== undefined ? { languageId } : {}),
           filePath,
@@ -584,6 +597,14 @@ export class PinnedContextStore {
           lazy: false,
           estimatedTokens: estimateTokens(fileData.content),
           contentHash: hashContent(fileData.content),
+          meta: {
+            kind: 'file',
+            truncated: fileData.truncated,
+            originalBytes: fileData.originalBytes,
+            includedBytes: fileData.includedBytes,
+            limitBytes: MAX_PINNED_FILE_BYTES,
+            fileName: basename(filePath),
+          },
         };
       }
 

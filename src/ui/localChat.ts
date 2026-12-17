@@ -5,10 +5,15 @@ import {
   ContextCollector,
   countCache,
   type DeviceContextInfo,
+  type FindRelatedCodeOptions,
+  findRelatedCode,
   onDidChangeGitState,
   type PinDescriptor,
   PinnedContextStore,
   packContextSync,
+  pinRelatedCandidate,
+  type RelatedCodeCandidate,
+  type RelatedCodeResult,
   type TerminalObserver,
 } from '../context';
 import { readLimits } from '../core/config';
@@ -33,6 +38,8 @@ import {
   type HostToWebviewMessage,
   type PinTarget,
   parseWebviewToHostMessage,
+  type RelatedCodeStateView,
+  type TurnNoticeView,
 } from './protocol';
 import {
   clearConversationStore,
@@ -83,6 +90,10 @@ export interface LocalChatDependencies {
   readonly proposalReview?: Pick<ProposalReview, 'preview' | 'generate'> | undefined;
   readonly promptLibrary?: PromptLibraryService | undefined;
   readonly terminalObserver?: TerminalObserver | undefined;
+  readonly findRelatedCode?:
+    | ((options?: FindRelatedCodeOptions) => Promise<RelatedCodeResult>)
+    | undefined;
+  readonly pinRelatedCandidate?: typeof pinRelatedCandidate | undefined;
 }
 
 interface LastRunSpec {
@@ -91,8 +102,18 @@ interface LastRunSpec {
   readonly source?: { readonly rootUri?: vscode.Uri | undefined } | undefined;
 }
 
+const MAX_CHIP_PREVIEW_CHARS = 240;
+
+function buildChipPreview(content: string): string | undefined {
+  const trimmed = content.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= MAX_CHIP_PREVIEW_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_CHIP_PREVIEW_CHARS - 1)}…`;
+}
+
 interface ConversationSession {
   readonly id: string;
+  readonly temporary: boolean;
   title: string;
   updatedAt: number;
   draft: string;
@@ -101,6 +122,8 @@ interface ConversationSession {
   readonly enabledItemIds: Set<string>;
   readonly disabledItemIds: Set<string>;
   readonly turnHistoryCounts: WeakMap<ExchangeView, number>;
+  relatedCode: RelatedCodeStateView;
+  readonly relatedCandidates: Map<string, RelatedCodeCandidate>;
   lastRun?: LastRunSpec | undefined;
 }
 
@@ -152,6 +175,10 @@ export class LocalChat implements vscode.WebviewViewProvider {
   private readonly proposalReview: Pick<ProposalReview, 'preview' | 'generate'> | undefined;
   private readonly promptLibrary: PromptLibraryService | undefined;
   private readonly terminalObserver: TerminalObserver | undefined;
+  private readonly relatedCodeFinder: (
+    options?: FindRelatedCodeOptions,
+  ) => Promise<RelatedCodeResult>;
+  private readonly relatedCandidatePinner: typeof pinRelatedCandidate;
 
   private readonly sessions = new Map<string, ConversationSession>();
   private activeId: string;
@@ -164,6 +191,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
   private idleCountTimer: ReturnType<typeof setTimeout> | undefined;
   private idleCountCts: vscode.CancellationTokenSource | undefined;
   private draftPersistTimer: ReturnType<typeof setTimeout> | undefined;
+  private relatedCodeCts: vscode.CancellationTokenSource | undefined;
 
   private exactBudgetSignature: string | undefined;
   private exactBudgetView: ContextBudgetView | undefined;
@@ -179,6 +207,8 @@ export class LocalChat implements vscode.WebviewViewProvider {
     this.proposalReview = deps.proposalReview;
     this.promptLibrary = deps.promptLibrary;
     this.terminalObserver = deps.terminalObserver;
+    this.relatedCodeFinder = deps.findRelatedCode ?? ((options) => findRelatedCode(options));
+    this.relatedCandidatePinner = deps.pinRelatedCandidate ?? pinRelatedCandidate;
 
     const sharedPins = deps.pins ?? deps.contextCollector?.pinnedStore ?? new PinnedContextStore();
     this.pins = sharedPins;
@@ -246,10 +276,11 @@ export class LocalChat implements vscode.WebviewViewProvider {
     return fresh;
   }
 
-  private createEmptySession(): ConversationSession {
+  private createEmptySession(temporary = false): ConversationSession {
     return {
       id: randomUUID(),
-      title: 'New chat',
+      temporary,
+      title: temporary ? 'Temporary chat' : 'New chat',
       updatedAt: Date.now(),
       draft: '',
       turns: [],
@@ -257,12 +288,15 @@ export class LocalChat implements vscode.WebviewViewProvider {
       enabledItemIds: new Set<string>(),
       disabledItemIds: new Set<string>(),
       turnHistoryCounts: new WeakMap<ExchangeView, number>(),
+      relatedCode: { status: 'idle', candidates: [] },
+      relatedCandidates: new Map<string, RelatedCodeCandidate>(),
     };
   }
 
   private fromPersisted(saved: PersistedConversation): ConversationSession {
     return {
       id: saved.id,
+      temporary: false,
       title: saved.title,
       updatedAt: saved.updatedAt,
       draft: saved.draft,
@@ -271,6 +305,8 @@ export class LocalChat implements vscode.WebviewViewProvider {
       enabledItemIds: new Set<string>(),
       disabledItemIds: new Set<string>(),
       turnHistoryCounts: new WeakMap<ExchangeView, number>(),
+      relatedCode: { status: 'idle', candidates: [] },
+      relatedCandidates: new Map<string, RelatedCodeCandidate>(),
     };
   }
 
@@ -484,7 +520,9 @@ export class LocalChat implements vscode.WebviewViewProvider {
         this.current.disabledItemIds.delete(msg.itemId);
         this.invalidateExactBudget();
         await this.refreshContextSnapshot();
-        await this.flushPersist();
+        if (!this.current.temporary) {
+          await this.flushPersist();
+        }
         break;
 
       case 'pinContext':
@@ -504,11 +542,26 @@ export class LocalChat implements vscode.WebviewViewProvider {
         break;
 
       case 'newConversation':
-        await this.newConversation();
+        await this.newConversation(Boolean(msg.temporary));
         break;
 
       case 'deleteConversation':
         await this.deleteConversation(msg.id);
+        break;
+
+      case 'dismissRelatedCode':
+        this.clearRelatedCodeLookup();
+        this.current.relatedCandidates.clear();
+        this.current.relatedCode = { status: 'idle', candidates: [] };
+        this.sync();
+        break;
+
+      case 'findRelatedCode':
+        await this.findRelatedCodeForActiveSession();
+        break;
+
+      case 'pinRelatedCode':
+        await this.pinRelatedCodeCandidate(msg.candidateId);
         break;
 
       case 'followUp':
@@ -747,7 +800,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
   }
 
   private scheduleDraftPersist(): void {
-    if (!this.storage || this.disposed) return;
+    if (!this.storage || this.disposed || this.current.temporary) return;
     if (this.draftPersistTimer !== undefined) {
       clearTimeout(this.draftPersistTimer);
     }
@@ -755,6 +808,145 @@ export class LocalChat implements vscode.WebviewViewProvider {
       this.draftPersistTimer = undefined;
       void this.flushPersist();
     }, DRAFT_PERSIST_DEBOUNCE_MS);
+  }
+
+  private clearRelatedCodeLookup(): void {
+    this.relatedCodeCts?.cancel();
+    this.relatedCodeCts?.dispose();
+    this.relatedCodeCts = undefined;
+    const session = this.sessions.get(this.activeId);
+    if (session?.relatedCode.status === 'loading') {
+      session.relatedCode = { status: 'idle', candidates: [] };
+    }
+  }
+
+  private isCandidatePinned(sessionId: string, candidate: RelatedCodeCandidate): boolean {
+    const existing = this.pins.list(sessionId);
+    return existing.some((pin) => {
+      if (pin.kind === 'symbol' && candidate.kind === 'symbol' && candidate.range) {
+        return (
+          pin.uri === candidate.uri &&
+          pin.range.startLine === candidate.range.startLine &&
+          pin.range.endLine === candidate.range.endLine
+        );
+      }
+      if (pin.kind === 'file') {
+        return (
+          pin.uri === candidate.uri &&
+          (!pin.range ||
+            (pin.range.startLine === candidate.line && pin.range.endLine === candidate.endLine))
+        );
+      }
+      return false;
+    });
+  }
+
+  async findRelatedCodeForActiveSession(): Promise<void> {
+    if (this.disposed || this.active) {
+      this.sync();
+      return;
+    }
+    this.clearRelatedCodeLookup();
+    const cts = new vscode.CancellationTokenSource();
+    this.relatedCodeCts = cts;
+    const session = this.current;
+    const sessionId = session.id;
+
+    session.relatedCandidates.clear();
+    session.relatedCode = {
+      status: 'loading',
+      message: 'Finding related code…',
+      candidates: [],
+    };
+    this.sync();
+
+    try {
+      // Symbol providers can belong to other extensions. Keep chat drafts private.
+      const editor = vscode.window.activeTextEditor;
+      const result = await this.relatedCodeFinder({
+        ...(editor ? { uri: editor.document.uri, position: editor.selection.active } : {}),
+        token: cts.token,
+      });
+      if (
+        this.disposed ||
+        cts.token.isCancellationRequested ||
+        this.relatedCodeCts !== cts ||
+        this.current.id !== sessionId
+      ) {
+        return;
+      }
+
+      session.relatedCandidates.clear();
+      const candidates = result.candidates.map((candidate) => {
+        session.relatedCandidates.set(candidate.id, candidate);
+        return {
+          id: candidate.id,
+          label: candidate.label,
+          relativePath: candidate.relativePath,
+          ...(candidate.line !== undefined ? { line: candidate.line } : {}),
+          ...(candidate.endLine !== undefined ? { endLine: candidate.endLine } : {}),
+          reason: candidate.reason,
+          pinned: this.isCandidatePinned(sessionId, candidate),
+        };
+      });
+
+      session.relatedCode = {
+        status: result.status,
+        ...(result.message !== undefined ? { message: result.message } : {}),
+        candidates,
+      };
+      this.sync();
+    } catch (error) {
+      if (
+        this.disposed ||
+        cts.token.isCancellationRequested ||
+        this.relatedCodeCts !== cts ||
+        this.current.id !== sessionId
+      ) {
+        return;
+      }
+      session.relatedCandidates.clear();
+      session.relatedCode = {
+        status: 'error',
+        message: error instanceof Error ? error.message : String(error),
+        candidates: [],
+      };
+      this.sync();
+    } finally {
+      if (this.relatedCodeCts === cts) {
+        this.relatedCodeCts = undefined;
+      }
+      cts.dispose();
+    }
+  }
+
+  async pinRelatedCodeCandidate(candidateId: string): Promise<void> {
+    if (this.disposed || this.active) {
+      this.sync();
+      return;
+    }
+    const session = this.current;
+    const candidate = session.relatedCandidates.get(candidateId);
+    if (!candidate) return;
+
+    const pinned = await this.relatedCandidatePinner(this.pins, session.id, candidate);
+    if (!pinned) {
+      void vscode.window.showInformationMessage(
+        'Could not pin related file. It may be excluded, too large, or outside the trusted workspace.',
+      );
+      return;
+    }
+
+    if (this.disposed || this.sessions.get(session.id) !== session) {
+      this.pins.clear(session.id);
+      return;
+    }
+    session.updatedAt = Date.now();
+    this.invalidateExactBudget();
+    await this.refreshContextSnapshot();
+    if (!session.temporary) {
+      await this.flushPersist();
+    }
   }
 
   private clearDraftPersistTimer(): void {
@@ -767,15 +959,21 @@ export class LocalChat implements vscode.WebviewViewProvider {
   private async flushPersist(): Promise<void> {
     this.clearDraftPersistTimer();
     if (!this.storage) return;
-    const conversations = Array.from(this.sessions.values()).map((s) => this.toPersisted(s));
+    const savedSessions = Array.from(this.sessions.values()).filter((s) => !s.temporary);
+    const conversations = savedSessions.map((s) => this.toPersisted(s));
+    const activeSession = this.sessions.get(this.activeId);
+    const persistedActiveId =
+      activeSession && !activeSession.temporary
+        ? activeSession.id
+        : (savedSessions.sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id ?? '');
     const saved = await saveConversationStore(this.storage, {
       version: 1,
-      activeId: this.activeId,
+      activeId: persistedActiveId,
       conversations,
     });
     const retainedIds = new Set(saved.conversations.map((c) => c.id));
-    for (const existingId of this.sessions.keys()) {
-      if (!retainedIds.has(existingId)) {
+    for (const [existingId, session] of this.sessions.entries()) {
+      if (!session.temporary && !retainedIds.has(existingId)) {
         this.sessions.delete(existingId);
         this.pins.clear(existingId);
       }
@@ -785,18 +983,25 @@ export class LocalChat implements vscode.WebviewViewProvider {
   private buildContextChipViews(): ContextChipView[] {
     const items = this.latestSnapshot?.items ?? [];
     const exact = Boolean(this.deviceContext?.exact);
-    return items.map((item) => ({
-      id: item.id,
-      kind: item.kind,
-      source: item.source,
-      label: item.label,
-      ...(item.detail !== undefined ? { detail: item.detail } : {}),
-      tokens: item.exactTokens ?? item.estimatedTokens,
-      exact: item.exactTokens !== undefined && exact,
-      pinned: item.pinned,
-      enabled: item.enabled,
-      ...(item.lazy ? { lazy: true } : {}),
-    }));
+    return items.map((item) => {
+      const preview = buildChipPreview(item.content);
+      const truncated =
+        item.meta?.kind === 'terminal' || item.meta?.kind === 'file' ? item.meta.truncated : false;
+      return {
+        id: item.id,
+        kind: item.kind,
+        source: item.source,
+        label: item.label,
+        ...(item.detail !== undefined ? { detail: item.detail } : {}),
+        ...(preview !== undefined ? { preview } : {}),
+        tokens: item.exactTokens ?? item.estimatedTokens,
+        exact: item.exactTokens !== undefined && exact,
+        pinned: item.pinned,
+        enabled: item.enabled,
+        ...(item.lazy ? { lazy: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      };
+    });
   }
 
   private hasCursorDiagnosticNow(): boolean {
@@ -822,6 +1027,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
 
   private buildConversationSummaries(): ConversationSummary[] {
     return Array.from(this.sessions.values())
+      .filter((session) => !session.temporary)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((session) => ({
         id: session.id,
@@ -849,6 +1055,14 @@ export class LocalChat implements vscode.WebviewViewProvider {
       budget: this.computeCurrentBudget(),
       slashCommands: this.getSlashCommands(),
       conversations: this.buildConversationSummaries(),
+      temporary: session.temporary,
+      relatedCode: {
+        ...session.relatedCode,
+        candidates: session.relatedCode.candidates.map((item) => {
+          const candidate = session.relatedCandidates.get(item.id);
+          return { ...item, pinned: !!candidate && this.isCandidatePinned(session.id, candidate) };
+        }),
+      },
       canInsertOrApply: this.getTargetEditor() !== undefined,
       hasCursorDiagnostic: this.hasCursorDiagnosticNow(),
       hasStagedChanges: Boolean(this.latestSnapshot?.hasStagedDiff),
@@ -914,16 +1128,34 @@ export class LocalChat implements vscode.WebviewViewProvider {
     void this.newConversation();
   }
 
-  async newConversation(): Promise<void> {
+  private discardTemporarySessions(exceptId?: string): void {
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.temporary && id !== exceptId) {
+        this.sessions.delete(id);
+        this.pins.clear(id);
+      }
+    }
+  }
+
+  async newConversation(temporary = false): Promise<void> {
     this.stop();
     this.active = undefined;
-    const fresh = this.createEmptySession();
+    this.clearRelatedCodeLookup();
+    if (this.draftPersistTimer !== undefined && !this.current.temporary) {
+      await this.flushPersist();
+    } else {
+      this.clearDraftPersistTimer();
+    }
+    this.discardTemporarySessions();
+    const fresh = this.createEmptySession(temporary);
     this.sessions.set(fresh.id, fresh);
     this.activeId = fresh.id;
     this.invalidateExactBudget();
     await this.refreshContextSnapshot();
     this.sync();
-    await this.flushPersist();
+    if (!temporary) {
+      await this.flushPersist();
+    }
   }
 
   async switchConversation(id: string): Promise<void> {
@@ -932,23 +1164,36 @@ export class LocalChat implements vscode.WebviewViewProvider {
       this.stop();
       this.active = undefined;
     }
+    this.clearRelatedCodeLookup();
+    if (this.draftPersistTimer !== undefined && !this.current.temporary) {
+      await this.flushPersist();
+    } else {
+      this.clearDraftPersistTimer();
+    }
+    const target = this.sessions.get(id);
+    this.discardTemporarySessions(id);
     this.activeId = id;
     const session = this.current;
     session.updatedAt = Date.now();
     this.invalidateExactBudget();
     await this.refreshContextSnapshot();
     this.sync();
-    await this.flushPersist();
+    if (!target?.temporary) {
+      await this.flushPersist();
+    }
   }
 
   async deleteConversation(id: string): Promise<void> {
-    if (!id || !this.sessions.has(id)) return;
-    const choice = await vscode.window.showWarningMessage(
-      'Delete this conversation?',
-      { modal: true },
-      'Delete',
-    );
-    if (choice !== 'Delete' || !this.sessions.has(id)) return;
+    const target = this.sessions.get(id);
+    if (!id || !target) return;
+    if (!target.temporary) {
+      const choice = await vscode.window.showWarningMessage(
+        'Delete this conversation?',
+        { modal: true },
+        'Delete',
+      );
+      if (choice !== 'Delete' || !this.sessions.has(id)) return;
+    }
     if (id === this.activeId && this.active) {
       this.stop();
       this.active = undefined;
@@ -966,7 +1211,9 @@ export class LocalChat implements vscode.WebviewViewProvider {
     this.invalidateExactBudget();
     await this.refreshContextSnapshot();
     this.sync();
-    await this.flushPersist();
+    if (!target.temporary) {
+      await this.flushPersist();
+    }
   }
 
   async clearAllHistory(): Promise<void> {
@@ -974,6 +1221,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
     this.active = undefined;
     this.clearDraftPersistTimer();
     this.clearIdleCount();
+    this.clearRelatedCodeLookup();
     for (const id of this.sessions.keys()) {
       this.pins.clear(id);
     }
@@ -1114,7 +1362,9 @@ export class LocalChat implements vscode.WebviewViewProvider {
       if (targetSession) targetSession.updatedAt = Date.now();
       this.invalidateExactBudget();
       await this.refreshContextSnapshot();
-      await this.flushPersist();
+      if (!targetSession?.temporary) {
+        await this.flushPersist();
+      }
     }
   }
 
@@ -1356,6 +1606,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
         user: string;
         assistant: string;
         notice: string;
+        notices?: ExchangeView['notices'];
         stats?: ExchangeView['stats'];
         followUps?: ExchangeView['followUps'];
       } = {
@@ -1416,10 +1667,72 @@ export class LocalChat implements vscode.WebviewViewProvider {
       if (result.followUps.length > 0) {
         mutableTurn.followUps = result.followUps;
       }
-      if (result.trimmed) {
-        mutableTurn.notice = 'Earlier turns were trimmed to fit the context window.';
-      } else if (result.chunked) {
-        mutableTurn.notice = `Summarized across ${result.chunkCount} chunks.`;
+
+      const turnNotices: TurnNoticeView[] = [];
+      const coverage = result.coverage;
+      if (coverage) {
+        if (coverage.chunks) {
+          const chunks = coverage.chunks;
+          const chunkMsg =
+            result.notices?.find(
+              (n) => n.kind === (chunks.omitted > 0 ? 'chunks-omitted' : 'chunks-complete'),
+            )?.message ??
+            (chunks.omitted > 0
+              ? `Processed ${chunks.processed} of ${chunks.available} chunks (${chunks.omitted} omitted).`
+              : `Summarized across ${chunks.processed} chunks.`);
+          turnNotices.push({
+            kind: 'chunkCoverage',
+            text: chunkMsg,
+            processedChunks: chunks.processed,
+            availableChunks: chunks.available,
+            omittedChunks: chunks.omitted,
+            ...(chunks.omittedLabels.length > 0 ? { omittedLabels: chunks.omittedLabels } : {}),
+          });
+        }
+        const fileNotices = result.notices?.filter((n) => n.kind === 'file-truncated') ?? [];
+        for (let i = 0; i < coverage.truncatedFiles.length; i++) {
+          const tf = coverage.truncatedFiles[i];
+          if (!tf) continue;
+          const fileMsg =
+            fileNotices[i]?.message ??
+            `${tf.fileName} was truncated to fit the ${Math.round((tf.limitBytes ?? 32_768) / 1024)} KiB file limit before analysis.`;
+          turnNotices.push({
+            kind: 'fileTruncated',
+            text: fileMsg,
+            fileName: tf.fileName,
+            ...(tf.originalBytes !== undefined ? { originalBytes: tf.originalBytes } : {}),
+            ...(tf.includedBytes !== undefined ? { includedBytes: tf.includedBytes } : {}),
+          });
+        }
+        if (coverage.historyTrimmed || result.trimmed) {
+          const histMsg =
+            result.notices?.find((n) => n.kind === 'history-trimmed')?.message ??
+            'Earlier turns were trimmed to fit the context window.';
+          turnNotices.push({
+            kind: 'historyTrimmed',
+            text: histMsg,
+          });
+        }
+      } else {
+        if (result.trimmed) {
+          turnNotices.push({
+            kind: 'historyTrimmed',
+            text: 'Earlier turns were trimmed to fit the context window.',
+          });
+        } else if (result.chunked) {
+          turnNotices.push({
+            kind: 'chunkCoverage',
+            text: `Summarized across ${result.chunkCount} chunks.`,
+            processedChunks: result.chunkCount,
+            availableChunks: result.chunkCount,
+            omittedChunks: 0,
+          });
+        }
+      }
+
+      if (turnNotices.length > 0) {
+        mutableTurn.notices = turnNotices;
+        mutableTurn.notice = turnNotices.map((n) => n.text).join(' ');
       } else if (mutableTurn.notice.startsWith('Summarizing chunk')) {
         mutableTurn.notice = '';
       }
@@ -1473,7 +1786,9 @@ export class LocalChat implements vscode.WebviewViewProvider {
       if (this.active === cancellation) {
         this.active = undefined;
         this.sync();
-        void this.flushPersist();
+        if (!session.temporary) {
+          void this.flushPersist();
+        }
         this.scheduleIdleCountRefinement();
       }
       cancellation.dispose();
@@ -1487,6 +1802,7 @@ export class LocalChat implements vscode.WebviewViewProvider {
     this.clearContextRefresh();
     this.clearIdleCount();
     this.clearDraftPersistTimer();
+    this.clearRelatedCodeLookup();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }

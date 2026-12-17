@@ -314,6 +314,64 @@ describe('conversation storage', () => {
     ]);
   });
 
+  it('persists and sanitizes structured turn notices', async () => {
+    const memento = new MemoryMemento();
+    const conv = makeConversation('conv-notices', 2000, {
+      turns: [
+        {
+          id: 't-cov',
+          format: 'markdown',
+          workflowId: 'review',
+          user: 'Review staged changes',
+          assistant: 'Checked 8 of 10 chunks.',
+          notice: 'Reviewed 8 of 10 chunks (2 omitted).',
+          notices: [
+            {
+              kind: 'chunkCoverage',
+              text: 'Reviewed 8 of 10 chunks (2 omitted).',
+              processedChunks: 8,
+              availableChunks: 10,
+              omittedChunks: 2,
+              omittedLabels: ['src/late.ts:10-40'],
+            },
+            {
+              kind: 'fileTruncated',
+              text: 'big.ts truncated to 32 KiB.',
+              fileName: 'big.ts',
+              originalBytes: 33_792,
+              includedBytes: 32_768,
+            },
+          ],
+        },
+      ],
+    });
+
+    await saveConversationStore(memento, {
+      version: 1,
+      activeId: 'conv-notices',
+      conversations: [conv],
+    });
+
+    const loaded = loadConversationStore(memento);
+    const notices = loaded.conversations[0]?.turns[0]?.notices;
+    expect(notices).toHaveLength(2);
+    expect(notices?.[0]).toEqual({
+      kind: 'chunkCoverage',
+      text: 'Reviewed 8 of 10 chunks (2 omitted).',
+      processedChunks: 8,
+      availableChunks: 10,
+      omittedChunks: 2,
+      omittedLabels: ['src/late.ts:10-40'],
+    });
+    expect(notices?.[1]).toEqual({
+      kind: 'fileTruncated',
+      text: 'big.ts truncated to 32 KiB.',
+      fileName: 'big.ts',
+      originalBytes: 33_792,
+      includedBytes: 32_768,
+    });
+  });
+
   it('clears all stored keys on clearConversationStore', async () => {
     const memento = new MemoryMemento();
     await saveConversationStore(memento, {

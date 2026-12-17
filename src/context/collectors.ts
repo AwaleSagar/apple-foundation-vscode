@@ -17,7 +17,7 @@ import {
 } from './types';
 
 const MAX_EXCERPT_BYTES = 16 * 1024;
-const MAX_FILE_BYTES = 32 * 1024;
+export const MAX_FILE_BYTES = 32 * 1024;
 const EXCERPT_RADIUS_LINES = 80;
 const DIAGNOSTIC_CURSOR_TOLERANCE_LINES = 2;
 const DIAGNOSTIC_SNIPPET_RADIUS_LINES = 3;
@@ -139,21 +139,25 @@ function buildFileItem(
   enabled: boolean,
 ): ContextItem {
   const raw = doc.getText();
+  const originalBytes = utf8ByteLength(raw);
   let content = raw;
+  let includedBytes = originalBytes;
   let truncated = false;
-  if (utf8ByteLength(raw) > MAX_FILE_BYTES) {
+  if (originalBytes > MAX_FILE_BYTES) {
     const buf = Buffer.from(raw, 'utf8');
     let end = MAX_FILE_BYTES;
     while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end -= 1;
+    includedBytes = end;
     content = `${buf.subarray(0, end).toString('utf8')}\n[… truncated at 32 KiB …]`;
     truncated = true;
   }
 
+  const fileName = basename(filePath);
   return {
     id: 'auto:file',
     kind: 'file',
     source,
-    label: basename(filePath),
+    label: fileName,
     detail: truncated ? `${filePath} (truncated)` : filePath,
     content,
     languageId: doc.languageId,
@@ -166,6 +170,14 @@ function buildFileItem(
     lazy: false,
     estimatedTokens: estimateTokens(content),
     contentHash: hashContent(content),
+    meta: {
+      kind: 'file',
+      truncated,
+      originalBytes,
+      includedBytes,
+      limitBytes: MAX_FILE_BYTES,
+      fileName,
+    },
   };
 }
 

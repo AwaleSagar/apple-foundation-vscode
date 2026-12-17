@@ -14,6 +14,8 @@ const api = acquireVsCodeApi();
 const conversation = document.getElementById('conversation');
 const welcome = document.getElementById('welcome');
 const starterButtons = welcome.querySelectorAll('button[data-action]');
+const browseCommands = document.getElementById('browse-commands');
+const startTemporary = document.getElementById('start-temporary');
 const turns = document.getElementById('turns');
 const input = document.getElementById('prompt');
 const send = document.getElementById('send');
@@ -21,11 +23,27 @@ const stop = document.getElementById('stop');
 const shortcuts = document.getElementById('shortcuts');
 const activity = document.getElementById('activity');
 const readiness = document.getElementById('readiness');
+const statusPill = readiness?.closest('.status-pill') ?? null;
+const historyToggle = document.getElementById('history-toggle');
+const historyPanel = document.getElementById('history-panel');
 const conversationSelect = document.getElementById('conversation-select');
 const newChatBtn = document.getElementById('new-chat');
 const deleteChatBtn = document.getElementById('delete-chat');
+const tempChatBtn = document.getElementById('temp-chat');
+const tempBanner = document.getElementById('temp-banner');
+const exitTempChatBtn = document.getElementById('exit-temp-chat');
 const contextBar = document.getElementById('context-bar');
 const pinContextBtn = document.getElementById('pin-context');
+const findRelatedBtn = document.getElementById('find-related');
+const relatedPanel = document.getElementById('related-panel');
+const relatedTitle = document.getElementById('related-title');
+const relatedStatus = document.getElementById('related-status');
+const relatedList = document.getElementById('related-list');
+const dismissRelatedBtn = document.getElementById('dismiss-related');
+const contextPreview = document.getElementById('context-preview');
+const contextPreviewTitle = document.getElementById('context-preview-title');
+const contextPreviewBody = document.getElementById('context-preview-body');
+const closeContextPreviewBtn = document.getElementById('close-context-preview');
 const budgetContainer = document.getElementById('budget-container');
 const budgetMeter = document.getElementById('budget-meter');
 const budgetLabel = document.getElementById('budget-label');
@@ -52,7 +70,10 @@ let hostDraft = '';
 let canInsertOrApply = false;
 let hasCursorDiagnostic = false;
 let hasStagedChanges = false;
+let isTemporary = false;
 let latestContextChips = [];
+let latestRelatedCode;
+let inspectedChipId = null;
 let showDisabledChips = false;
 let conversationsList = [];
 
@@ -68,8 +89,44 @@ function utf8ByteLength(text) {
   return textEncoder ? textEncoder.encode(text).length : text.length;
 }
 
+function formatByteSize(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return '';
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function formatLineRange(line, endLine) {
+  if (typeof line !== 'number' || !Number.isFinite(line)) return '';
+  if (typeof endLine === 'number' && Number.isFinite(endLine) && endLine > line) {
+    return `:${line}-${endLine}`;
+  }
+  return `:${line}`;
+}
+
 function nearEnd() {
   return conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight < 48;
+}
+
+function updateReadiness(text) {
+  const label = typeof text === 'string' ? text : '';
+  readiness.textContent = label;
+  if (!statusPill) return;
+  statusPill.title = label || 'Apple Intelligence on-device status';
+  if (/^On device\b/i.test(label)) {
+    statusPill.dataset.state = 'ready';
+  } else if (/downloading|preparing|limited|warming/i.test(label)) {
+    statusPill.dataset.state = 'warning';
+  } else if (/checking|loading/i.test(label)) {
+    statusPill.dataset.state = 'checking';
+  } else {
+    statusPill.dataset.state = 'error';
+  }
+}
+
+function setHistoryOpen(open) {
+  if (!historyPanel || !historyToggle) return;
+  historyPanel.hidden = !open;
+  historyToggle.setAttribute('aria-expanded', String(open));
 }
 
 function shortcutItem(keyText, description) {
@@ -82,14 +139,11 @@ function shortcutItem(keyText, description) {
 
 function updateShortcuts() {
   if (busy) {
-    shortcuts.replaceChildren(
-      shortcutItem('Escape', 'to stop'),
-      shortcutItem('Enter', 'for a new line'),
-    );
+    shortcuts.replaceChildren(shortcutItem('Escape', 'stop'), shortcutItem('Enter', 'newline'));
   } else {
     shortcuts.replaceChildren(
-      shortcutItem('Enter', 'to send'),
-      shortcutItem('Shift+Enter', 'for a new line'),
+      shortcutItem('Enter', 'send'),
+      shortcutItem('Shift+Enter', 'newline'),
     );
   }
 }
@@ -107,22 +161,43 @@ function updateCodeActionButtons() {
   }
 }
 
+function renderTemporaryState() {
+  if (tempChatBtn) {
+    tempChatBtn.setAttribute('aria-pressed', String(isTemporary));
+    tempChatBtn.title = isTemporary
+      ? 'Temporary chat active (not saved) — click for a saved chat'
+      : 'Start temporary chat (not saved)';
+    tempChatBtn.disabled = !conversationId || busy;
+  }
+  if (tempBanner) {
+    tempBanner.hidden = !isTemporary;
+  }
+  if (exitTempChatBtn) {
+    exitTempChatBtn.disabled = !conversationId || busy;
+  }
+}
+
 function controls() {
   send.hidden = busy;
   send.disabled = !conversationId || busy || submitting || !input.value.trim();
   stop.hidden = !busy;
+  if (startTemporary)
+    startTemporary.hidden = isTemporary || Boolean(selectedFile) || hasStagedChanges;
+  if (browseCommands) browseCommands.disabled = !conversationId || busy || Boolean(input.value);
   for (const button of starterButtons) {
     const action = button.dataset.action;
     const needsSelection = action === 'explain' || action === 'doc';
     const needsDiag = action === 'fix';
-    const needsStaged = action === 'review';
-    button.disabled =
-      !conversationId ||
-      busy ||
-      submitting ||
+    const needsStaged = action === 'review' || action === 'commit';
+    button.hidden =
       (needsSelection && !selectedFile) ||
       (needsDiag && !hasCursorDiagnostic) ||
-      (needsStaged && !hasStagedChanges);
+      (needsStaged && !hasStagedChanges) ||
+      (action === 'summarize' && (Boolean(selectedFile) || !canInsertOrApply));
+    button.disabled = !conversationId || busy || submitting || button.hidden;
+  }
+  if (historyToggle) {
+    historyToggle.disabled = busy;
   }
   if (conversationSelect) {
     conversationSelect.disabled = busy || conversationsList.length === 0;
@@ -131,12 +206,16 @@ function controls() {
     newChatBtn.disabled = !conversationId;
   }
   if (deleteChatBtn) {
-    const canDelete = conversationsList.length > 1;
+    const canDelete = !isTemporary && conversationsList.length > 1;
     deleteChatBtn.hidden = !canDelete;
     deleteChatBtn.disabled = busy || !canDelete;
   }
+  renderTemporaryState();
   if (pinContextBtn) {
     pinContextBtn.disabled = !conversationId || busy;
+  }
+  if (findRelatedBtn) {
+    findRelatedBtn.disabled = !conversationId || busy || latestRelatedCode?.status === 'loading';
   }
   if (contextBar) {
     for (const button of contextBar.querySelectorAll('button.chip-toggle')) {
@@ -144,6 +223,11 @@ function controls() {
     }
     for (const button of contextBar.querySelectorAll('button.chip-remove')) {
       button.disabled = busy;
+    }
+  }
+  if (relatedList) {
+    for (const button of relatedList.querySelectorAll('button.related-pin-btn')) {
+      button.disabled = busy || button.getAttribute('aria-pressed') === 'true';
     }
   }
   for (const button of turns.querySelectorAll('button.regenerate-btn')) {
@@ -161,8 +245,12 @@ function showSelection(file) {
   const hint = document.getElementById('context-hint');
   if (hint) {
     hint.textContent = file
-      ? `Use the selection in ${file}, or draft a message for staged changes.`
-      : 'Select code to explain or document it, or stage changes for a commit message.';
+      ? `Your selection in ${file} is ready to use.`
+      : hasStagedChanges
+        ? 'Review your staged changes or draft a commit message.'
+        : isTemporary
+          ? 'This conversation disappears when you switch chats or reload the window.'
+          : 'Select code in the editor or ask a question below. Chats are saved on this Mac.';
   }
   controls();
 }
@@ -323,15 +411,91 @@ function formatReplyStats(stats) {
   return parts.join(' · ');
 }
 
+function createTurnNoticeElement(item) {
+  const card = element('div', 'turn-notice');
+  const kind = typeof item.kind === 'string' ? item.kind : 'info';
+  card.dataset.noticeKind = kind;
+
+  let badgeText = 'Note';
+  let metaText = '';
+  let detailText = typeof item.detail === 'string' ? item.detail : '';
+
+  if (kind === 'chunkCoverage') {
+    const hasCounts =
+      typeof item.processedChunks === 'number' && typeof item.availableChunks === 'number';
+    const partial =
+      (typeof item.omittedChunks === 'number' && item.omittedChunks > 0) ||
+      (hasCounts && item.processedChunks < item.availableChunks);
+    card.dataset.partial = String(partial);
+    badgeText = partial ? 'Partial coverage' : 'Chunks processed';
+    if (hasCounts) {
+      metaText = `${item.processedChunks} of ${item.availableChunks} chunks`;
+    }
+    if (Array.isArray(item.omittedLabels) && item.omittedLabels.length > 0 && !detailText) {
+      const labels = item.omittedLabels.slice(0, 3);
+      const remaining = (item.omittedChunks ?? item.omittedLabels.length) - labels.length;
+      detailText = `Skipped ${labels.join(', ')}${remaining > 0 ? ` and ${remaining} more` : ''}`;
+    }
+  } else if (kind === 'fileTruncated') {
+    badgeText = 'File truncated';
+    const metaParts = [];
+    if (item.fileName) metaParts.push(item.fileName);
+    if (typeof item.includedBytes === 'number' && typeof item.originalBytes === 'number') {
+      metaParts.push(
+        `${formatByteSize(item.includedBytes)} of ${formatByteSize(item.originalBytes)}`,
+      );
+    }
+    metaText = metaParts.join(' · ');
+  } else if (kind === 'historyTrimmed') {
+    badgeText = 'History trimmed';
+  } else if (kind === 'warning') {
+    badgeText = 'Warning';
+  } else if (kind === 'error') {
+    badgeText = 'Error';
+  }
+
+  const head = element('div', 'turn-notice-head');
+  head.append(element('span', 'turn-notice-badge', badgeText));
+  if (metaText) {
+    head.append(element('span', 'turn-notice-meta', metaText));
+  }
+  card.append(head);
+
+  if (item.text && !(kind === 'chunkCoverage' && metaText && (detailText || !item.omittedChunks))) {
+    card.append(element('p', 'turn-notice-text', item.text));
+  }
+  if (detailText) {
+    card.append(element('p', 'turn-notice-detail', detailText));
+  }
+  return card;
+}
+
+function renderTurnNotices(entry, turn) {
+  const structured = Array.isArray(turn.notices) ? turn.notices : [];
+  if (structured.length > 0) {
+    entry.noticesEl.replaceChildren(...structured.map(createTurnNoticeElement));
+    entry.noticesEl.hidden = false;
+    entry.notice.textContent = '';
+  } else {
+    entry.noticesEl.replaceChildren();
+    entry.noticesEl.hidden = true;
+    entry.notice.textContent = turn.notice ?? '';
+  }
+}
+
 function appendTurn(turn, fallbackId) {
   const article = element('article', 'exchange');
   const question = element('div', 'question');
   question.append(element('span', 'sr-only', 'You: '), document.createTextNode(turn.user));
   const speaker = element('h2', 'speaker');
-  const mark = element('span', 'mark');
-  mark.setAttribute('aria-hidden', 'true');
-  speaker.append(mark, document.createTextNode('Apple On-Device'));
+  const dot = element('span', 'speaker-dot');
+  dot.setAttribute('aria-hidden', 'true');
+  speaker.append(dot, document.createTextNode('Apple On-Device'));
   const answer = element('div', 'answer');
+  const noticesEl = element('div', 'turn-notices');
+  noticesEl.setAttribute('role', 'note');
+  noticesEl.setAttribute('aria-label', 'Coverage and context notices');
+  noticesEl.hidden = true;
   const notice = element('p', 'notice');
   const footer = element('footer', 'reply-footer');
   footer.hidden = true;
@@ -346,7 +510,7 @@ function appendTurn(turn, fallbackId) {
   followupsEl.setAttribute('aria-label', 'Suggested follow-ups');
   followupsEl.hidden = true;
   footer.append(meta, followupsEl);
-  article.append(question, speaker, answer, notice, footer);
+  article.append(question, speaker, answer, noticesEl, notice, footer);
   turns.append(article);
   return {
     id: turn.id ?? fallbackId,
@@ -354,6 +518,7 @@ function appendTurn(turn, fallbackId) {
     format: turn.format,
     article,
     answer,
+    noticesEl,
     notice,
     footer,
     statsEl,
@@ -422,7 +587,7 @@ function updateTurnFooter(entry, turn, isLast, isBusy) {
 function updateReply(reply, turn, preserveSelection = false) {
   reply.text = turn.assistant;
   paint(reply, preserveSelection);
-  reply.notice.textContent = turn.notice;
+  renderTurnNotices(reply, turn);
 }
 
 function renderConversations(conversations, activeId) {
@@ -439,10 +604,33 @@ function renderConversations(conversations, activeId) {
   conversationSelect.value = activeId ?? '';
 }
 
+function renderContextPreview() {
+  if (!contextPreview || !contextPreviewTitle || !contextPreviewBody) return;
+  const chip = inspectedChipId
+    ? latestContextChips.find(
+        (item) => item.id === inspectedChipId && typeof item.preview === 'string' && item.preview,
+      )
+    : undefined;
+  if (!chip) {
+    inspectedChipId = null;
+    contextPreview.hidden = true;
+    contextPreviewTitle.textContent = '';
+    contextPreviewBody.textContent = '';
+    return;
+  }
+  const titleParts = [chip.label];
+  if (chip.detail) titleParts.push(chip.detail);
+  if (chip.truncated) titleParts.push('truncated');
+  contextPreviewTitle.textContent = titleParts.join(' · ');
+  contextPreviewBody.textContent = chip.preview;
+  contextPreview.hidden = false;
+}
+
 function createChipElement(chip) {
   const chipEl = element('div', 'context-chip');
   if (!chip.enabled) chipEl.classList.add('disabled');
   if (chip.pinned) chipEl.classList.add('pinned');
+  if (chip.truncated) chipEl.classList.add('truncated');
   chipEl.setAttribute('role', 'listitem');
   chipEl.dataset.itemId = chip.id;
 
@@ -457,7 +645,7 @@ function createChipElement(chip) {
     : `${chip.exact ? '' : '~'}${chip.tokens} tok`;
   toggle.setAttribute(
     'aria-label',
-    `${chip.enabled ? 'Disable' : 'Enable'} ${chip.label}${badgeText ? ` (${badgeText})` : ''}`,
+    `${chip.enabled ? 'Disable' : 'Enable'} ${chip.label}${badgeText ? ` (${badgeText})` : ''}${chip.truncated ? ', truncated' : ''}`,
   );
   if (chip.detail) toggle.title = chip.detail;
 
@@ -467,6 +655,22 @@ function createChipElement(chip) {
   if (badgeText) {
     toggle.append(element('span', 'chip-tokens', badgeText));
   }
+  if (chip.truncated) {
+    const trunc = element('span', 'chip-trunc-flag', 'truncated');
+    trunc.title = 'Content was truncated to fit the context limit';
+    toggle.append(trunc);
+  }
+
+  chipEl.append(toggle);
+
+  if (typeof chip.preview === 'string' && chip.preview.length > 0) {
+    const inspect = element('button', 'chip-inspect', '⋯');
+    inspect.type = 'button';
+    inspect.setAttribute('aria-label', `Preview ${chip.label}`);
+    inspect.setAttribute('aria-expanded', String(inspectedChipId === chip.id));
+    inspect.title = 'Preview included content';
+    chipEl.append(inspect);
+  }
 
   if (chip.pinned) {
     const remove = element('button', 'chip-remove', '×');
@@ -474,9 +678,7 @@ function createChipElement(chip) {
     remove.disabled = busy;
     remove.setAttribute('aria-label', `Remove ${chip.label}`);
     remove.title = `Remove ${chip.label}`;
-    chipEl.append(toggle, remove);
-  } else {
-    chipEl.append(toggle);
+    chipEl.append(remove);
   }
   return chipEl;
 }
@@ -511,6 +713,86 @@ function renderContextChips(chips) {
   }
 
   contextBar.replaceChildren(...nodes);
+  renderContextPreview();
+}
+
+function renderRelatedCode(relatedCode) {
+  latestRelatedCode = relatedCode;
+  if (!relatedPanel || !relatedTitle || !relatedStatus || !relatedList) return;
+
+  if (!relatedCode || relatedCode.status === 'idle') {
+    relatedPanel.hidden = true;
+    relatedStatus.hidden = true;
+    relatedList.hidden = true;
+    relatedList.replaceChildren();
+    findRelatedBtn?.setAttribute('aria-expanded', 'false');
+    return;
+  }
+
+  relatedPanel.hidden = false;
+  findRelatedBtn?.setAttribute('aria-expanded', 'true');
+
+  if (relatedCode.status === 'loading') {
+    relatedTitle.textContent = 'Related code';
+    relatedStatus.textContent =
+      relatedCode.message || 'Searching workspace symbols and references…';
+    relatedStatus.hidden = false;
+    relatedList.replaceChildren();
+    relatedList.hidden = true;
+    return;
+  }
+
+  const candidates = Array.isArray(relatedCode.candidates) ? relatedCode.candidates : [];
+  if (relatedCode.status === 'ready' && candidates.length > 0) {
+    relatedTitle.textContent = `Related code (${candidates.length})`;
+    if (relatedCode.message) {
+      relatedStatus.textContent = relatedCode.message;
+      relatedStatus.hidden = false;
+    } else {
+      relatedStatus.textContent = '';
+      relatedStatus.hidden = true;
+    }
+    const items = candidates.map((candidate) => {
+      const li = element('li', 'related-item');
+      li.dataset.candidateId = candidate.id;
+
+      const info = element('div', 'related-item-info');
+      const locationText = `${candidate.relativePath}${formatLineRange(candidate.line, candidate.endLine)}`;
+      const locEl = element('span', 'related-loc', locationText);
+      locEl.title = locationText;
+      const reasonEl = element('span', 'related-reason', candidate.reason || candidate.label);
+      reasonEl.title = candidate.reason || candidate.label;
+      info.append(locEl, reasonEl);
+
+      const pinBtn = element('button', 'related-pin-btn', candidate.pinned ? 'Pinned' : 'Pin');
+      pinBtn.type = 'button';
+      pinBtn.setAttribute('aria-pressed', String(Boolean(candidate.pinned)));
+      pinBtn.setAttribute(
+        'aria-label',
+        candidate.pinned ? `${locationText} pinned` : `Pin ${locationText}`,
+      );
+      pinBtn.disabled = busy || Boolean(candidate.pinned);
+
+      li.append(info, pinBtn);
+      return li;
+    });
+    relatedList.replaceChildren(...items);
+    relatedList.hidden = false;
+    return;
+  }
+
+  relatedTitle.textContent = 'Related code';
+  relatedList.replaceChildren();
+  relatedList.hidden = true;
+  if (relatedCode.status === 'unavailable') {
+    relatedStatus.textContent =
+      relatedCode.message || 'Related code search requires a trusted local workspace.';
+  } else if (relatedCode.status === 'error') {
+    relatedStatus.textContent = relatedCode.message || 'Could not search related code.';
+  } else {
+    relatedStatus.textContent = relatedCode.message || 'No related code found.';
+  }
+  relatedStatus.hidden = false;
 }
 
 function renderBudget() {
@@ -689,6 +971,18 @@ function syncTurns(nextTurns, isBusy) {
   }
 }
 
+function latestNoticeSummary(turn) {
+  if (!turn) return '';
+  if (turn.notice) return turn.notice;
+  if (Array.isArray(turn.notices) && turn.notices.length > 0) {
+    return turn.notices
+      .map((item) => item.text)
+      .filter(Boolean)
+      .join(' ');
+  }
+  return '';
+}
+
 function render(state) {
   cancelAnimationFrame(frame);
   frame = undefined;
@@ -702,6 +996,7 @@ function render(state) {
     cancelDraftSave();
     deferredPaint = false;
     slashDismissed = false;
+    inspectedChipId = null;
     conversationId = state.conversationId;
     input.value = state.draft ?? '';
     turns.replaceChildren();
@@ -712,19 +1007,22 @@ function render(state) {
   canInsertOrApply = Boolean(state.canInsertOrApply);
   hasCursorDiagnostic = Boolean(state.hasCursorDiagnostic);
   hasStagedChanges = Boolean(state.hasStagedChanges);
+  isTemporary = Boolean(state.temporary);
   hostBudget = state.budget;
   hostDraft = state.draft ?? '';
 
-  syncTurns(state.turns, state.busy);
-
-  welcome.hidden = state.turns.length > 0;
-  readiness.textContent = state.readiness;
   const wasBusy = busy;
   busy = state.busy;
   submitting = false;
 
+  syncTurns(state.turns, state.busy);
+
+  welcome.hidden = state.turns.length > 0;
+  updateReadiness(state.readiness);
+
   renderConversations(state.conversations, state.conversationId);
   renderContextChips(state.contextChips);
+  renderRelatedCode(state.relatedCode);
   renderBudget();
   updateSlashMenu();
 
@@ -738,12 +1036,13 @@ function render(state) {
     if (busy && !latest.text) latest.answer.textContent = 'Generating…';
     else if (!latest.text) latest.answer.replaceChildren();
   }
+  const lastTurn = state.turns.length > 0 ? state.turns[state.turns.length - 1] : undefined;
   if (busy) {
-    activity.textContent = latest?.notice.textContent || 'Generating reply';
+    activity.textContent = latestNoticeSummary(lastTurn) || 'Generating reply';
   } else if (wasBusy && latest) {
-    activity.textContent = latest.notice.textContent || 'Reply complete';
+    activity.textContent = latestNoticeSummary(lastTurn) || 'Reply complete';
   } else if (reset) {
-    activity.textContent = '';
+    activity.textContent = isTemporary ? 'Temporary chat started. Nothing is saved.' : '';
   }
   if (focusPrompt) input.focus();
   if (follow && !deferredPaint) conversation.scrollTop = conversation.scrollHeight;
@@ -758,7 +1057,7 @@ window.addEventListener('message', (event) => {
   if (data.type === 'focus') input.focus();
   if (data.type === 'state') render(data);
   if (data.type === 'selection') showSelection(data.file);
-  if (data.type === 'readiness') readiness.textContent = data.text;
+  if (data.type === 'readiness') updateReadiness(data.text);
   if (data.type === 'restoreDraft') {
     if (data.conversationId && data.conversationId !== conversationId) return;
     cancelDraftSave();
@@ -847,6 +1146,14 @@ turns.addEventListener('click', (event) => {
   }
 });
 
+browseCommands?.addEventListener('click', () => {
+  if (!conversationId || input.value || busy) return;
+  input.value = '/';
+  input.focus();
+  input.dispatchEvent(new Event('input'));
+});
+startTemporary?.addEventListener('click', () => tempChatBtn?.click());
+
 welcome.addEventListener('click', (event) => {
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled || !conversationId || busy || submitting) return;
@@ -855,18 +1162,49 @@ welcome.addEventListener('click', (event) => {
   api.postMessage({ type: 'action', conversationId, action: button.dataset.action });
 });
 
+historyToggle?.addEventListener('click', () => {
+  if (!historyPanel) return;
+  const nextOpen = historyPanel.hidden;
+  setHistoryOpen(nextOpen);
+  if (nextOpen && conversationSelect && !conversationSelect.disabled) {
+    conversationSelect.focus();
+  }
+});
+
+function syncDraftBeforeLeave() {
+  if (isTemporary) cancelDraftSave();
+  else flushDraftSave();
+}
+
 conversationSelect?.addEventListener('change', () => {
   if (conversationSelect.value && conversationSelect.value !== conversationId) {
+    syncDraftBeforeLeave();
+    setHistoryOpen(false);
     api.postMessage({ type: 'switchConversation', id: conversationSelect.value });
   }
 });
 
 newChatBtn?.addEventListener('click', () => {
+  syncDraftBeforeLeave();
+  setHistoryOpen(false);
   api.postMessage({ type: 'newConversation' });
 });
 
+tempChatBtn?.addEventListener('click', () => {
+  if (!conversationId || busy) return;
+  syncDraftBeforeLeave();
+  setHistoryOpen(false);
+  api.postMessage({ type: 'newConversation', temporary: !isTemporary });
+});
+
+exitTempChatBtn?.addEventListener('click', () => {
+  if (!conversationId || busy) return;
+  cancelDraftSave();
+  api.postMessage({ type: 'newConversation', temporary: false });
+});
+
 deleteChatBtn?.addEventListener('click', () => {
-  if (conversationId && !busy) {
+  if (conversationId && !busy && !isTemporary) {
     api.postMessage({ type: 'deleteConversation', id: conversationId });
   }
 });
@@ -876,6 +1214,16 @@ contextBar?.addEventListener('click', (event) => {
   if (moreBtn) {
     showDisabledChips = !showDisabledChips;
     renderContextChips(latestContextChips);
+    return;
+  }
+  const inspectBtn = event.target.closest('button.chip-inspect');
+  if (inspectBtn) {
+    const chipEl = inspectBtn.closest('.context-chip');
+    const itemId = chipEl?.dataset.itemId;
+    if (itemId) {
+      inspectedChipId = inspectedChipId === itemId ? null : itemId;
+      renderContextChips(latestContextChips);
+    }
     return;
   }
   if (!conversationId || busy) return;
@@ -897,9 +1245,38 @@ contextBar?.addEventListener('click', (event) => {
   }
 });
 
+closeContextPreviewBtn?.addEventListener('click', () => {
+  inspectedChipId = null;
+  renderContextChips(latestContextChips);
+});
+
 pinContextBtn?.addEventListener('click', () => {
   if (conversationId && !busy) {
     api.postMessage({ type: 'pinContext', conversationId, target: 'pick' });
+  }
+});
+
+findRelatedBtn?.addEventListener('click', () => {
+  if (conversationId && !busy) {
+    api.postMessage({ type: 'findRelatedCode', conversationId });
+  }
+});
+
+dismissRelatedBtn?.addEventListener('click', () => {
+  if (conversationId) {
+    api.postMessage({ type: 'dismissRelatedCode', conversationId });
+  }
+  renderRelatedCode(undefined);
+});
+
+relatedList?.addEventListener('click', (event) => {
+  const pinBtn = event.target.closest('button.related-pin-btn');
+  if (!pinBtn || pinBtn.disabled || !conversationId || busy) return;
+  const item = pinBtn.closest('.related-item');
+  const candidateId = item?.dataset.candidateId;
+  if (candidateId) {
+    pinBtn.disabled = true;
+    api.postMessage({ type: 'pinRelatedCode', conversationId, candidateId });
   }
 });
 
@@ -987,6 +1364,14 @@ document.addEventListener('keydown', (event) => {
   } else if (event.key === 'Escape' && busy) {
     event.preventDefault();
     api.postMessage({ type: 'stop', conversationId });
+  } else if (event.key === 'Escape' && historyPanel && !historyPanel.hidden) {
+    event.preventDefault();
+    setHistoryOpen(false);
+    historyToggle?.focus();
+  } else if (event.key === 'Escape' && contextPreview && !contextPreview.hidden) {
+    event.preventDefault();
+    inspectedChipId = null;
+    renderContextChips(latestContextChips);
   }
 });
 

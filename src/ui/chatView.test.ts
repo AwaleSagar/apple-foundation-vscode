@@ -67,6 +67,17 @@ describe('chatView', () => {
     expect(html).toContain('aria-live="polite"');
     expect(html).toContain('data-action="fix" disabled');
     expect(html).toContain('data-action="review" disabled');
-    expect(html).toContain('Type <kbd>/</kbd> for all commands.');
+    expect(html).toContain('id="browse-commands"');
+    expect(html).toContain('id="start-temporary"');
+    expect(html).toContain('id="history-toggle"');
+    expect(html).toContain('id="history-panel"');
+    expect(html).toContain('id="temp-chat"');
+    expect(html).toContain('id="temp-banner"');
+    expect(html).toContain('id="exit-temp-chat"');
+    expect(html).toContain('id="find-related"');
+    expect(html).toContain('id="related-panel"');
+    expect(html).toContain('id="related-list"');
+    expect(html).toContain('id="context-preview"');
+    expect(html).toContain('class="welcome-mark"');
   });
 });

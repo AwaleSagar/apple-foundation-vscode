@@ -7,6 +7,7 @@ export {
   type MapReduceOptions,
   type MapReduceResult,
   mapReduce,
+  type OmittedChunkInfo,
   type SplitOptions,
   splitIntoChunks,
   type TextChunk,
@@ -48,18 +49,25 @@ export {
 } from './prompts';
 export {
   type ContextMaterializer,
+  formatWorkflowNotices,
   type WorkflowClient,
   WorkflowRegistry,
   type WorkflowRegistryDependencies,
 } from './registry';
 export type {
+  ChunkCoverage,
   DeliveryTarget,
   FollowUpAction,
   OutputFormat,
   PostProcessResult,
   PromptLibraryEntry,
   SlashCommandInfo,
+  TruncatedFileInfo,
+  WorkflowCoverage,
   WorkflowId,
+  WorkflowNotice,
+  WorkflowNoticeKind,
+  WorkflowNoticeSeverity,
   WorkflowPromptInput,
   WorkflowResult,
   WorkflowRunOptions,

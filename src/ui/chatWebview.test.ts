@@ -380,6 +380,25 @@ describe('chat.js webview behavior', () => {
     const budgetLabel = new FakeElement('span');
     const slashMenu = new FakeElement('div');
     slashMenu.hidden = true;
+    const historyToggleBtn = new FakeElement('button');
+    const historyPanel = new FakeElement('div');
+    historyPanel.hidden = true;
+    const tempChatBtn = new FakeElement('button');
+    const tempBanner = new FakeElement('div');
+    tempBanner.hidden = true;
+    const exitTempChatBtn = new FakeElement('button');
+    const findRelatedBtn = new FakeElement('button');
+    const relatedPanel = new FakeElement('div');
+    relatedPanel.hidden = true;
+    const relatedTitle = new FakeElement('span');
+    const relatedStatus = new FakeElement('p');
+    const relatedList = new FakeElement('div');
+    const dismissRelatedBtn = new FakeElement('button');
+    const contextPreview = new FakeElement('div');
+    contextPreview.hidden = true;
+    const contextPreviewTitle = new FakeElement('span');
+    const contextPreviewBody = new FakeElement('pre');
+    const closeContextPreviewBtn = new FakeElement('button');
 
     const byId: Record<string, FakeElement> = {
       conversation,
@@ -403,6 +422,21 @@ describe('chat.js webview behavior', () => {
             'budget-meter': budgetMeter,
             'budget-label': budgetLabel,
             'slash-menu': slashMenu,
+            'history-toggle': historyToggleBtn,
+            'history-panel': historyPanel,
+            'temp-chat': tempChatBtn,
+            'temp-banner': tempBanner,
+            'exit-temp-chat': exitTempChatBtn,
+            'find-related': findRelatedBtn,
+            'related-panel': relatedPanel,
+            'related-title': relatedTitle,
+            'related-status': relatedStatus,
+            'related-list': relatedList,
+            'dismiss-related': dismissRelatedBtn,
+            'context-preview': contextPreview,
+            'context-preview-title': contextPreviewTitle,
+            'context-preview-body': contextPreviewBody,
+            'close-context-preview': closeContextPreviewBtn,
           }
         : {}),
     };
@@ -503,6 +537,21 @@ describe('chat.js webview behavior', () => {
         budgetMeter,
         budgetLabel,
         slashMenu,
+        historyToggleBtn,
+        historyPanel,
+        tempChatBtn,
+        tempBanner,
+        exitTempChatBtn,
+        findRelatedBtn,
+        relatedPanel,
+        relatedTitle,
+        relatedStatus,
+        relatedList,
+        dismissRelatedBtn,
+        contextPreview,
+        contextPreviewTitle,
+        contextPreviewBody,
+        closeContextPreviewBtn,
       },
       clipboard: fakeNavigator.clipboard,
       getClipboardText: () => clipboardText,
@@ -612,6 +661,7 @@ describe('chat.js webview behavior', () => {
       conversationId: 'conv-1',
       draft: '',
       selectedFile: 'app.ts',
+      hasStagedChanges: true,
       turns: [],
       busy: false,
       readiness: 'On device',
@@ -890,6 +940,8 @@ describe('chat.js webview behavior', () => {
     });
     expect(env.elements.fixBtn.disabled).toBe(true);
     expect(env.elements.reviewBtn.disabled).toBe(true);
+    expect(env.elements.commitBtn.hidden).toBe(true);
+    expect(env.elements.explainBtn.hidden).toBe(true);
 
     env.sendFromHost({
       type: 'state',
@@ -904,6 +956,7 @@ describe('chat.js webview behavior', () => {
     });
     expect(env.elements.fixBtn.disabled).toBe(false);
     expect(env.elements.reviewBtn.disabled).toBe(false);
+    expect(env.elements.commitBtn.hidden).toBe(false);
 
     env.elements.welcome.dispatch('click', { target: env.elements.fixBtn });
     expect(env.posted).toContainEqual({ type: 'action', conversationId: 'conv-1', action: 'fix' });
@@ -1194,5 +1247,135 @@ describe('chat.js webview behavior', () => {
     });
     expect(env.elements.turns.querySelectorAll('.exchange')).toHaveLength(1);
     expect(env.elements.turns.querySelector('.answer')?.innerHTML).toContain('Regenerated answer');
+  });
+
+  it('supports temporary chat controls, structured coverage notices, inspectable chip previews, and Find related code', async () => {
+    const env = await mountWebview(true);
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-saved',
+      draft: '',
+      selectedFile: 'auth.ts',
+      temporary: false,
+      turns: [
+        {
+          id: 't-cov',
+          format: 'markdown',
+          workflowId: 'review',
+          user: 'Review staged changes',
+          assistant: 'No issues found in the first 8 of 10 reviewed chunks.',
+          notice: 'Reviewed 8 of 10 chunks.',
+          notices: [
+            {
+              kind: 'chunkCoverage',
+              text: 'Reviewed 8 of 10 chunks (2 omitted).',
+              processedChunks: 8,
+              availableChunks: 10,
+              omittedChunks: 2,
+              omittedLabels: ['src/late.ts:1-40'],
+            },
+            {
+              kind: 'fileTruncated',
+              text: 'big.ts was truncated to 32 KiB.',
+              fileName: 'big.ts',
+              originalBytes: 33_792,
+              includedBytes: 32_768,
+            },
+          ],
+        },
+      ],
+      busy: false,
+      readiness: 'On device · 4,096 tokens',
+      contextChips: [
+        {
+          id: 'pin:terminal',
+          kind: 'terminal',
+          source: 'pinned',
+          label: 'Terminal: vitest',
+          preview: 'FAIL src/auth.test.ts',
+          tokens: 40,
+          exact: false,
+          pinned: true,
+          enabled: true,
+          truncated: true,
+        },
+      ],
+      relatedCode: {
+        status: 'ready',
+        candidates: [
+          {
+            id: 'cand-1',
+            label: 'auth.test.ts:10-25',
+            relativePath: 'src/auth.test.ts',
+            line: 10,
+            endLine: 25,
+            reason: 'Test file for auth.ts',
+            pinned: false,
+          },
+        ],
+      },
+      conversations: [{ id: 'conv-saved', title: 'Review', updatedAt: 100, turnCount: 1 }],
+      canInsertOrApply: true,
+    });
+
+    // Structured notices render distinctly.
+    const noticeEls = env.elements.turns.querySelectorAll('.turn-notice');
+    expect(noticeEls).toHaveLength(2);
+    expect(noticeEls[0]?.dataset['noticeKind']).toBe('chunkCoverage');
+    expect(noticeEls[1]?.dataset['noticeKind']).toBe('fileTruncated');
+
+    // Inspectable chip preview opens #context-preview.
+    const inspectBtn = env.elements.contextBar.querySelector('button.chip-inspect');
+    expect(inspectBtn).not.toBeNull();
+    env.elements.contextBar.dispatch('click', { target: inspectBtn });
+    expect(env.elements.contextPreview.hidden).toBe(false);
+    expect(env.elements.contextPreviewBody.textContent).toContain('FAIL src/auth.test.ts');
+
+    // Find related code trigger, candidate pin, and dismiss.
+    env.elements.findRelatedBtn.dispatch('click');
+    expect(env.posted).toContainEqual({
+      type: 'findRelatedCode',
+      conversationId: 'conv-saved',
+    });
+
+    expect(env.elements.relatedPanel.hidden).toBe(false);
+    const pinCandidateBtn = env.elements.relatedList.querySelector('button.related-pin-btn');
+    expect(pinCandidateBtn).not.toBeNull();
+    env.elements.relatedList.dispatch('click', { target: pinCandidateBtn });
+    expect(env.posted).toContainEqual({
+      type: 'pinRelatedCode',
+      conversationId: 'conv-saved',
+      candidateId: 'cand-1',
+    });
+
+    env.elements.dismissRelatedBtn.dispatch('click');
+    expect(env.posted).toContainEqual({
+      type: 'dismissRelatedCode',
+      conversationId: 'conv-saved',
+    });
+
+    // Temporary chat button starts a temporary chat; banner appears when temporary: true.
+    env.elements.tempChatBtn.dispatch('click');
+    expect(env.posted).toContainEqual({ type: 'newConversation', temporary: true });
+
+    env.sendFromHost({
+      type: 'state',
+      conversationId: 'conv-temp',
+      draft: '',
+      selectedFile: undefined,
+      temporary: true,
+      turns: [],
+      busy: false,
+      readiness: 'On device · 4,096 tokens',
+      conversations: [{ id: 'conv-saved', title: 'Review', updatedAt: 100, turnCount: 1 }],
+      canInsertOrApply: false,
+    });
+    expect(env.elements.tempBanner.hidden).toBe(false);
+    expect(env.elements.deleteChatBtn.hidden).toBe(true);
+
+    // Exiting temporary chat requests a new saved conversation.
+    env.elements.exitTempChatBtn.dispatch('click');
+    expect(env.posted).toContainEqual({ type: 'newConversation', temporary: false });
   });
 });

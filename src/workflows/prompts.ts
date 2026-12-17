@@ -785,11 +785,19 @@ const reviewSpec: WorkflowSpec = {
     if (hasTag) {
       sanitized = sanitized
         .split('\n')
-        .filter((line) => !/^\s*no issues found(?: in staged changes)?\.?\s*$/i.test(line))
+        .filter(
+          (line) =>
+            !/^\s*no issues found(?: in (?:staged changes|the (?:first \d+ of \d+ )?reviewed chunks))?\.?\s*$/i.test(
+              line,
+            ),
+        )
         .join('\n')
         .trim();
     }
-    const hasNoIssues = /^no issues found(?: in staged changes)?\.?$/i.test(sanitized);
+    const hasNoIssues =
+      /^no issues found(?: in (?:staged changes|the (?:first \d+ of \d+ )?reviewed chunks))?\.?$/i.test(
+        sanitized,
+      );
     const hasPlaceholder = /\bfile:(?:L?\d+|line)\b/i.test(sanitized);
     const hasFileRef =
       !hasPlaceholder &&
@@ -1192,11 +1200,17 @@ export function buildReviewChunkMapMessages(
 export function buildReviewReduceMessages(
   combinedSummaries: string,
   prompt: string,
+  partialCoverage?: { readonly processed: number; readonly available: number },
 ): ChatMessage[] {
+  const isPartial =
+    partialCoverage !== undefined && partialCoverage.processed < partialCoverage.available;
+  const noIssuesInstruction = isPartial
+    ? `ONLY if zero issues remain across these ${partialCoverage.processed} of ${partialCoverage.available} reviewed chunks, reply with the single line: "No issues found in the reviewed chunks." Never claim the entire staged diff was reviewed, and never append that line after a finding.`
+    : 'ONLY if zero issues remain across all chunks, reply with the single line: "No issues found in staged changes." Never append that line after a finding.';
   const system =
     `${BASE_RULES} Deduplicate and combine these chunk review findings into a concise review. ` +
     'Keep concrete bullets with actual `path:line` and [bug], [risk], or [edge-case] tags. ' +
-    'ONLY if zero issues remain across all chunks, reply with the single line: "No issues found in staged changes." Never append that line after a finding.';
+    noIssuesInstruction;
   const parts = [`Chunk findings:\n${combinedSummaries}`];
   if (prompt.trim()) parts.push(`Review focus: ${prompt.trim()}`);
   return [

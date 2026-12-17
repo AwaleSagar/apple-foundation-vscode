@@ -1021,4 +1021,412 @@ describe('LocalChat 0.5 context chips, debouncing, persistence, regenerate, and 
     expect(generate).toHaveBeenCalledTimes(1);
     chat.dispose();
   });
+
+  it('temporary chat never persists turns, draft, pins, or metadata to workspaceState and cannot evict saved chats', async () => {
+    const memento = createMemoryMemento();
+    const savedConversations = Array.from({ length: 20 }, (_, i) => ({
+      id: `saved-${i}`,
+      title: `Saved chat ${i}`,
+      updatedAt: 1000 + i * 10,
+      draft: `saved draft ${i}`,
+      turns: [
+        {
+          id: `t-${i}`,
+          format: 'markdown' as const,
+          user: `Saved question ${i}`,
+          assistant: `Saved answer ${i}`,
+          notice: '',
+        },
+      ],
+      history: [
+        { role: 'user' as const, content: `Saved question ${i}` },
+        { role: 'assistant' as const, content: `Saved answer ${i}` },
+      ],
+      pins: [],
+    }));
+    await memento.update('appleFoundation.localChat.conversations.v1', {
+      version: 1,
+      activeId: 'saved-19',
+      conversations: savedConversations,
+    });
+    await memento.update('appleFoundation.localChat.activeId.v1', 'saved-19');
+
+    const updateSpy = vi.spyOn(memento, 'update');
+    const { editor } = createFakeEditor('secretClientCode()');
+    mockActiveTextEditor = editor;
+
+    const client = {
+      status: vi.fn().mockResolvedValue({ context: 4096 }),
+      generate: vi.fn().mockImplementation(async (_m, _l, _t, onDelta) => {
+        onDelta('temporary reply secret');
+      }),
+    } as unknown as NativeClient;
+
+    const chat1 = new LocalChat(client, vscode.Uri.file('/ext'), { storage: memento });
+    const fake1 = createFakeView();
+    chat1.resolveWebviewView(fake1.view);
+    await fake1.receiveMessage({ type: 'ready' });
+    expect(fake1.latestState()?.['temporary']).toBe(false);
+    expect((fake1.latestState()?.['conversations'] as unknown[])?.length).toBe(20);
+
+    // Start a temporary conversation.
+    await fake1.receiveMessage({ type: 'newConversation', temporary: true });
+    const tempId = fake1.latestState()?.['conversationId'] as string;
+    expect(fake1.latestState()?.['temporary']).toBe(true);
+    expect(
+      (fake1.latestState()?.['conversations'] as { id: string }[])?.some((c) => c.id === tempId),
+    ).toBe(false);
+
+    // Draft, pin selection, and send a turn in temporary mode.
+    await fake1.receiveMessage({
+      type: 'draft',
+      conversationId: tempId,
+      text: 'temporary secret draft',
+    });
+    await chat1.pinContext('selection', tempId);
+    await fake1.receiveMessage({
+      type: 'send',
+      conversationId: tempId,
+      text: 'temporary secret question',
+    });
+
+    expect((fake1.latestState()?.['turns'] as { assistant: string }[])?.[0]?.assistant).toBe(
+      'temporary reply secret',
+    );
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Reload into a fresh LocalChat instance and verify zero temporary data persisted and all 20 saved chats remain intact.
+    chat1.dispose();
+    const persisted = loadConversationStore(memento);
+    expect(persisted.conversations).toHaveLength(20);
+    expect(persisted.activeId).toBe('saved-19');
+    expect(JSON.stringify(persisted)).not.toContain('temporary secret');
+    expect(JSON.stringify(persisted)).not.toContain(tempId);
+
+    const chat2 = new LocalChat(client, vscode.Uri.file('/ext'), { storage: memento });
+    const fake2 = createFakeView();
+    chat2.resolveWebviewView(fake2.view);
+    await fake2.receiveMessage({ type: 'ready' });
+    expect(fake2.latestState()?.['conversationId']).toBe('saved-19');
+    expect(fake2.latestState()?.['temporary']).toBe(false);
+    expect((fake2.latestState()?.['conversations'] as unknown[])?.length).toBe(20);
+    chat2.dispose();
+  });
+
+  it('preserves pending saved draft when entering temporary chat and never leaks temporary draft across sessions', async () => {
+    vi.useFakeTimers();
+    const memento = createMemoryMemento();
+    const client = {
+      status: vi.fn().mockResolvedValue({ context: 4096 }),
+      generate: vi.fn(),
+    } as unknown as NativeClient;
+
+    const chat = new LocalChat(client, vscode.Uri.file('/ext'), { storage: memento });
+    const fake = createFakeView();
+    chat.resolveWebviewView(fake.view);
+    await fake.receiveMessage({ type: 'ready' });
+    const savedId = fake.latestState()?.['conversationId'] as string;
+
+    // Type a draft in the saved chat (debounce timer is still pending, <500ms).
+    await fake.receiveMessage({
+      type: 'draft',
+      conversationId: savedId,
+      text: 'important saved draft',
+    });
+
+    // Switch into temporary chat before the 500ms debounce fires.
+    await fake.receiveMessage({ type: 'newConversation', temporary: true });
+    const tempId = fake.latestState()?.['conversationId'] as string;
+    expect(fake.latestState()?.['temporary']).toBe(true);
+    expect(fake.latestState()?.['draft']).toBe('');
+
+    // Verify the pending saved draft was flushed before entering temporary mode.
+    const storedAfterEnter = loadConversationStore(memento);
+    expect(storedAfterEnter.conversations.find((c) => c.id === savedId)?.draft).toBe(
+      'important saved draft',
+    );
+
+    // Type a draft in temporary chat, advance past debounce, then switch back to saved chat.
+    await fake.receiveMessage({
+      type: 'draft',
+      conversationId: tempId,
+      text: 'ephemeral secret draft',
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await fake.receiveMessage({ type: 'switchConversation', id: savedId });
+
+    expect(fake.latestState()?.['temporary']).toBe(false);
+    expect(fake.latestState()?.['draft']).toBe('important saved draft');
+    const storedAfterReturn = loadConversationStore(memento);
+    expect(JSON.stringify(storedAfterReturn)).not.toContain('ephemeral secret draft');
+    chat.dispose();
+  });
+
+  it('surfaces distinct chunk coverage (8 of 10), 33 KiB file truncation, and history trimming notices separately', async () => {
+    const fakeWorkflows = {
+      listSlashCommands: () => [],
+      get: (id: string) =>
+        id === 'review'
+          ? {
+              id: 'review' as const,
+              title: 'Review staged changes',
+              slashCommand: 'review',
+              description: 'Review staged diff',
+              exposeInParticipant: true,
+              outputFormat: 'markdown' as const,
+              defaultDelivery: 'chat' as const,
+              saveToHistory: false,
+              supportsMapReduce: true,
+              requiredContextKinds: ['stagedDiff' as const],
+              buildPrompt: () => ({ system: '', user: '' }),
+              postProcess: (raw: string) => ({ ok: true as const, text: raw, normalized: false }),
+              followUps: [],
+            }
+          : undefined,
+      resolveCustomPrompt: () => undefined,
+      run: vi.fn().mockResolvedValue({
+        workflowId: 'review',
+        label: 'Review staged changes',
+        text: 'No issues found in the first 8 of 10 reviewed chunks.',
+        rawText: 'No issues found in the first 8 of 10 reviewed chunks.',
+        outputFormat: 'markdown',
+        delivery: 'chat',
+        chunked: true,
+        chunkCount: 8,
+        availableChunkCount: 10,
+        omittedChunkCount: 2,
+        retried: false,
+        trimmed: false,
+        totalMs: 500,
+        coverage: {
+          chunks: {
+            processed: 8,
+            available: 10,
+            omitted: 2,
+            complete: false,
+            omittedChunks: [
+              { index: 9, label: 'src/lateA.ts (lines 1-40)', startLine: 1, endLine: 40 },
+              { index: 10, label: 'src/lateB.ts (lines 1-30)', startLine: 1, endLine: 30 },
+            ],
+            omittedLabels: ['src/lateA.ts (lines 1-40)', 'src/lateB.ts (lines 1-30)'],
+          },
+          truncatedFiles: [
+            {
+              fileName: 'large.ts',
+              filePath: 'src/large.ts',
+              originalBytes: 33_792,
+              includedBytes: 32_768,
+              limitBytes: 32_768,
+            },
+          ],
+          historyTrimmed: false,
+          partial: true,
+        },
+        notices: [
+          {
+            kind: 'chunks-omitted' as const,
+            severity: 'warning' as const,
+            message:
+              'Reviewed 8 of 10 chunks (2 omitted: src/lateA.ts (lines 1-40), src/lateB.ts (lines 1-30)).',
+          },
+          {
+            kind: 'file-truncated' as const,
+            severity: 'warning' as const,
+            message: 'large.ts was truncated to 32 KiB (33 KiB original) before analysis.',
+          },
+        ],
+        packed: {
+          included: [],
+          dropped: [],
+          history: [],
+          historyTrimmed: false,
+          formattedContext: '',
+          budget: {
+            totalWindow: 4096,
+            inputBudget: 3000,
+            reservedOutput: 1024,
+            systemTokens: 100,
+            promptTokens: 50,
+            historyTokens: 0,
+            contextTokens: 200,
+            usedInputTokens: 350,
+            remainingInputTokens: 2650,
+            exact: false,
+            overflow: false,
+          },
+        },
+        followUps: [],
+      }),
+    } as unknown as WorkflowRegistry;
+
+    const collector = {
+      collect: vi.fn().mockResolvedValue({
+        capturedAt: Date.now(),
+        hasStagedDiff: true,
+        hasUnstagedDiff: false,
+        diagnosticCount: 0,
+        items: [],
+        warnings: [],
+      }),
+      materializeChip: vi.fn(),
+      pinnedStore: undefined,
+    } as unknown as ContextCollector;
+
+    const client = {
+      status: vi.fn().mockResolvedValue({ context: 4096 }),
+      generate: vi.fn(),
+    } as unknown as NativeClient;
+
+    const chat = new LocalChat(client, vscode.Uri.file('/ext'), {
+      workflows: fakeWorkflows,
+      contextCollector: collector,
+    });
+    const fake = createFakeView();
+    chat.resolveWebviewView(fake.view);
+    await fake.receiveMessage({ type: 'ready' });
+    const convId = fake.latestState()?.['conversationId'] as string;
+
+    await fake.receiveMessage({ type: 'send', conversationId: convId, text: '/review' });
+    const turn = (
+      fake.latestState()?.['turns'] as {
+        notice: string;
+        notices?: {
+          kind: string;
+          text: string;
+          processedChunks?: number;
+          availableChunks?: number;
+          omittedChunks?: number;
+          fileName?: string;
+        }[];
+      }[]
+    )?.[0];
+
+    expect(turn?.notices).toHaveLength(2);
+    expect(turn?.notices?.[0]?.kind).toBe('chunkCoverage');
+    expect(turn?.notices?.[0]?.processedChunks).toBe(8);
+    expect(turn?.notices?.[0]?.availableChunks).toBe(10);
+    expect(turn?.notices?.[0]?.omittedChunks).toBe(2);
+    expect(turn?.notices?.[1]?.kind).toBe('fileTruncated');
+    expect(turn?.notices?.[1]?.fileName).toBe('large.ts');
+    expect(turn?.notices?.some((n) => n.kind === 'historyTrimmed')).toBe(false);
+    expect(turn?.notice).not.toContain('Earlier turns were trimmed');
+    chat.dispose();
+  });
+
+  it('runs user-initiated Find related code discovery, pins chosen candidate, and respects dismiss/unavailable states', async () => {
+    const memento = createMemoryMemento();
+    const candidate = {
+      id: 'rel-1',
+      kind: 'symbol' as const,
+      category: 'test' as const,
+      label: 'auth.test.ts:12-28',
+      uri: 'file:///workspace/src/auth.test.ts',
+      relativePath: 'src/auth.test.ts',
+      line: 12,
+      endLine: 28,
+      range: { startLine: 12, endLine: 28 },
+      reason: 'Test file for auth.ts',
+      score: 90,
+    };
+    const findRelatedSpy = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 'ready' as const,
+        candidates: [candidate],
+        excludedCount: 1,
+        truncated: false,
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        status: 'unavailable' as const,
+        unavailableReason: 'untrusted' as const,
+        message: 'Trust this workspace to find related code.',
+        candidates: [],
+        excludedCount: 0,
+        truncated: false,
+        warnings: [],
+      });
+    const pinRelatedSpy = vi.fn().mockImplementation(async (pins, convId, cand) => {
+      return pins.pinSymbol(convId, {
+        name: cand.label,
+        uri: vscode.Uri.parse(cand.uri),
+        filePath: cand.relativePath,
+        range: cand.range,
+      });
+    });
+
+    const client = {
+      status: vi.fn().mockResolvedValue({ context: 4096 }),
+      generate: vi.fn(),
+    } as unknown as NativeClient;
+
+    const chat = new LocalChat(client, vscode.Uri.file('/ext'), {
+      storage: memento,
+      findRelatedCode: findRelatedSpy,
+      pinRelatedCandidate: pinRelatedSpy,
+    });
+    const fake = createFakeView();
+    chat.resolveWebviewView(fake.view);
+    await fake.receiveMessage({ type: 'ready' });
+    const convId = fake.latestState()?.['conversationId'] as string;
+
+    // Never runs passively before user trigger.
+    await fake.receiveMessage({
+      type: 'draft',
+      conversationId: convId,
+      text: 'Private unsent question',
+    });
+    expect(findRelatedSpy).not.toHaveBeenCalled();
+
+    // User triggers Find related code.
+    await fake.receiveMessage({ type: 'findRelatedCode', conversationId: convId });
+    expect(findRelatedSpy).toHaveBeenCalledTimes(1);
+    expect(findRelatedSpy.mock.calls[0]?.[0]).not.toHaveProperty('query');
+    const readyState = fake.latestState()?.['relatedCode'] as {
+      status: string;
+      candidates: { id: string; relativePath: string; reason: string; pinned: boolean }[];
+    };
+    expect(readyState.status).toBe('ready');
+    expect(readyState.candidates).toEqual([
+      expect.objectContaining({
+        id: 'rel-1',
+        relativePath: 'src/auth.test.ts',
+        reason: 'Test file for auth.ts',
+        pinned: false,
+      }),
+    ]);
+
+    // User chooses to pin the candidate.
+    await fake.receiveMessage({
+      type: 'pinRelatedCode',
+      conversationId: convId,
+      candidateId: 'rel-1',
+    });
+    expect(pinRelatedSpy).toHaveBeenCalledTimes(1);
+    const pinnedState = fake.latestState()?.['relatedCode'] as {
+      candidates: { id: string; pinned: boolean }[];
+    };
+    expect(pinnedState.candidates[0]?.pinned).toBe(true);
+    const pins = loadConversationStore(memento).conversations[0]?.pins;
+    expect(pins).toHaveLength(1);
+    await fake.receiveMessage({
+      type: 'removeContext',
+      conversationId: convId,
+      itemId: pins?.[0]?.id,
+    });
+    expect(fake.latestState()?.['relatedCode']).toMatchObject({ candidates: [{ pinned: false }] });
+
+    // Dismissing resets state to idle.
+    await fake.receiveMessage({ type: 'dismissRelatedCode', conversationId: convId });
+    expect(fake.latestState()?.['relatedCode']).toEqual({ status: 'idle', candidates: [] });
+
+    // Unavailable state surfaces clear message.
+    await fake.receiveMessage({ type: 'findRelatedCode', conversationId: convId });
+    expect(fake.latestState()?.['relatedCode']).toEqual({
+      status: 'unavailable',
+      message: 'Trust this workspace to find related code.',
+      candidates: [],
+    });
+    chat.dispose();
+  });
 });

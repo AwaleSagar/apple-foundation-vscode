@@ -61,6 +61,7 @@ try {
     'fixture',
   );
   writeFileSync(join(folder, 'config.ts'), 'const timeoutMs = 5000;\n');
+  writeFileSync(join(folder, 'config.test.ts'), 'export const expectedTimeout = 5000;\n');
   const flags = ['--user-data-dir', profile, '--extensions-dir', join(root, 'installed')];
   const [cli, ...args] = resolveCliArgsFromVSCodeExecutablePath(executable, {
     reuseMachineInstall: true,

@@ -14,6 +14,7 @@ import './inlineEdit';
 import './editorActions.test';
 import * as assert from 'node:assert';
 import * as vscode from 'vscode';
+import { findRelatedCode, PinnedContextStore, pinRelatedCandidate } from '../../context';
 import { NativeClient } from '../../native/client';
 
 const EXTENSION_ID = 'sagarawale.apple-foundation-vscode';
@@ -117,6 +118,20 @@ if (process.env['APPLE_LOCAL_PACKAGE_TEST']) {
   suite('packaged local assistant', () => {
     const run = <T = string>(name: string, ...args: unknown[]) =>
       vscode.commands.executeCommand<T>(`appleFoundation.${name}`, ...args);
+    test('finds a matching test with VS Code search and includes it only after pinning', async () => {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      assert.ok(folder);
+      const pins = new PinnedContextStore();
+      const result = await findRelatedCode({ uri: vscode.Uri.joinPath(folder.uri, 'config.ts') });
+      const candidate = result.candidates.find((item) => item.relativePath === 'config.test.ts');
+      assert.ok(candidate, JSON.stringify(result));
+      assert.deepEqual(pins.list('demo'), []);
+      assert.ok(await pinRelatedCandidate(pins, 'demo', candidate));
+      const items = await pins.resolveItems('demo');
+      assert.equal(items.length, 1);
+      assert.match(items[0]?.content ?? '', /expectedTimeout/);
+    });
+
     test('loads the installed VSIX and streams one answer, recalls history, stops, and restarts', async () => {
       const extension = vscode.extensions.getExtension(EXTENSION_ID);
       assert.ok(extension?.extensionPath.includes('installed/'));

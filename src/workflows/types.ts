@@ -1,5 +1,6 @@
 import type { ContextItem, ContextKind, ContextSnapshot, PackedContext } from '../context/types';
 import type { HistoryTurn } from '../core/history';
+import type { OmittedChunkInfo } from './chunking';
 
 export type WorkflowId =
   | 'explain'
@@ -86,6 +87,48 @@ export interface WorkflowRunOptions {
   readonly onTrimmed?: (() => void) | undefined;
 }
 
+export type WorkflowNoticeKind =
+  | 'chunks-omitted'
+  | 'chunks-complete'
+  | 'file-truncated'
+  | 'history-trimmed';
+
+export type WorkflowNoticeSeverity = 'info' | 'warning';
+
+export interface WorkflowNotice {
+  readonly kind: WorkflowNoticeKind;
+  readonly severity: WorkflowNoticeSeverity;
+  readonly message: string;
+}
+
+export interface ChunkCoverage {
+  readonly processed: number;
+  readonly available: number;
+  readonly omitted: number;
+  readonly complete: boolean;
+  readonly omittedChunks: readonly OmittedChunkInfo[];
+  readonly omittedLabels: readonly string[];
+}
+
+export interface TruncatedFileInfo {
+  readonly fileName: string;
+  readonly filePath: string;
+  readonly originalBytes?: number | undefined;
+  readonly includedBytes?: number | undefined;
+  readonly limitBytes?: number | undefined;
+}
+
+export interface WorkflowCoverage {
+  /** Present when map-reduce chunking ran. */
+  readonly chunks?: ChunkCoverage | undefined;
+  /** Input files truncated before splitting or packing (e.g. 32 KiB active-file cap). */
+  readonly truncatedFiles: readonly TruncatedFileInfo[];
+  /** True only when earlier conversation history turns were dropped. */
+  readonly historyTrimmed: boolean;
+  /** True when any input content was omitted or truncated (chunks omitted or files truncated). */
+  readonly partial: boolean;
+}
+
 export interface WorkflowResult {
   readonly workflowId?: WorkflowId | undefined;
   readonly customPromptId?: string | undefined;
@@ -96,8 +139,13 @@ export interface WorkflowResult {
   readonly delivery: DeliveryTarget;
   readonly chunked: boolean;
   readonly chunkCount: number;
+  readonly availableChunkCount?: number | undefined;
+  readonly omittedChunkCount?: number | undefined;
   readonly retried: boolean;
+  /** True only when earlier conversation turns were trimmed (never for omitted chunks or truncated files). */
   readonly trimmed: boolean;
+  readonly coverage?: WorkflowCoverage | undefined;
+  readonly notices?: readonly WorkflowNotice[] | undefined;
   readonly firstTokenMs?: number | undefined;
   readonly totalMs: number;
   readonly tokensPerSec?: number | undefined;

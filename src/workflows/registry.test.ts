@@ -638,4 +638,189 @@ describe('WorkflowRegistry', () => {
     expect(mrRes.text.length).toBeLessThanOrEqual(72);
     expect(mrRes.text).toBe('feat: add retry budget tracking: expose helper status');
   });
+
+  it('reports exact 8 of 10 chunk coverage for a 10-chunk review without claiming full review or history trimming', async () => {
+    const tenFileDiff = Array.from({ length: 10 }, (_, idx) =>
+      [
+        `diff --git a/src/f${idx}.ts b/src/f${idx}.ts`,
+        `--- a/src/f${idx}.ts`,
+        `+++ b/src/f${idx}.ts`,
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        `+const v${idx} = "${'payload '.repeat(14)}";`,
+      ].join('\n'),
+    ).join('\n');
+
+    const onTrimmed = vi.fn();
+    let reduceSystem = '';
+    const client: WorkflowClient = {
+      generate: vi.fn<WorkflowClient['generate']>(async (messages, _limits, _token, onDelta) => {
+        const userMsg = messages.at(-1)?.content ?? '';
+        if (userMsg.includes('Chunk findings:')) {
+          reduceSystem = messages[0]?.content ?? '';
+          // Simulate a model overclaiming full review despite partial input.
+          onDelta('No issues found in staged changes.');
+        } else {
+          onDelta('No issues in this chunk.');
+        }
+      }),
+    };
+
+    const registry = new WorkflowRegistry(client);
+    const result = await registry.run(
+      {
+        workflowId: 'review',
+        snapshot: makeSnapshot({
+          hasStagedDiff: true,
+          items: [
+            makeItem({
+              id: 'auto:stagedDiff',
+              kind: 'stagedDiff',
+              content: tenFileDiff,
+              enabled: true,
+              estimatedTokens: Buffer.byteLength(tenFileDiff, 'utf8'),
+            }),
+          ],
+        }),
+        deviceContext: { context: 768, exact: false },
+        limits: { maxContextTokens: 768, maxOutputTokens: 128 },
+        onTrimmed,
+      },
+      TOKEN_OK,
+    );
+
+    expect(result.chunked).toBe(true);
+    expect(result.chunkCount).toBe(8);
+    expect(result.availableChunkCount).toBe(10);
+    expect(result.omittedChunkCount).toBe(2);
+    expect(result.trimmed).toBe(false);
+    expect(onTrimmed).not.toHaveBeenCalled();
+
+    expect(result.coverage?.historyTrimmed).toBe(false);
+    expect(result.coverage?.partial).toBe(true);
+    expect(result.coverage?.truncatedFiles).toEqual([]);
+    expect(result.coverage?.chunks?.processed).toBe(8);
+    expect(result.coverage?.chunks?.available).toBe(10);
+    expect(result.coverage?.chunks?.omitted).toBe(2);
+    expect(result.coverage?.chunks?.complete).toBe(false);
+    expect(result.coverage?.chunks?.omittedLabels).toEqual(['src/f8.ts', 'src/f9.ts']);
+    expect(result.coverage?.chunks?.omittedChunks.map((c) => c.index)).toEqual([8, 9]);
+
+    const chunkNotice = result.notices?.find((n) => n.kind === 'chunks-omitted');
+    expect(chunkNotice).toBeDefined();
+    expect(chunkNotice?.severity).toBe('warning');
+    expect(chunkNotice?.message).toContain('8 of 10');
+    expect(chunkNotice?.message).toContain('src/f8.ts');
+    expect(chunkNotice?.message).toContain('src/f9.ts');
+    expect(result.notices?.some((n) => n.kind === 'history-trimmed')).toBe(false);
+
+    // Must not claim a full review either in prompt instruction or final output.
+    expect(reduceSystem).toContain('8 of 10');
+    expect(result.text).not.toBe('No issues found in staged changes.');
+    expect(result.text).toContain('8 of 10');
+  });
+
+  it('reports 33 KiB file truncation separately from chunk omission and history trimming', async () => {
+    const truncatedContent = `${'const line = 1;\n'.repeat(2048)}\n[… truncated at 32 KiB …]`;
+    const client: WorkflowClient = {
+      generate: vi.fn<WorkflowClient['generate']>(async (_messages, _limits, _token, onDelta) => {
+        onDelta('Summary of large file.\n\n**Key symbols**\n- `line`');
+      }),
+    };
+
+    const registry = new WorkflowRegistry(client);
+    const result = await registry.run(
+      {
+        workflowId: 'summarize',
+        snapshot: makeSnapshot({
+          fileName: 'large.ts',
+          filePath: 'src/large.ts',
+          languageId: 'typescript',
+          items: [
+            makeItem({
+              id: 'auto:file',
+              kind: 'file',
+              label: 'large.ts',
+              filePath: 'src/large.ts',
+              detail: 'src/large.ts (truncated)',
+              content: truncatedContent,
+              enabled: true,
+              estimatedTokens: Buffer.byteLength(truncatedContent, 'utf8'),
+              meta: {
+                kind: 'file',
+                truncated: true,
+                originalBytes: 33 * 1024,
+                includedBytes: 32 * 1024,
+                limitBytes: 32 * 1024,
+                fileName: 'large.ts',
+              },
+            }),
+          ],
+        }),
+        deviceContext: { context: 65536, exact: false },
+        limits: { maxContextTokens: 65536, maxOutputTokens: 256 },
+      },
+      TOKEN_OK,
+    );
+
+    expect(result.trimmed).toBe(false);
+    expect(result.coverage?.historyTrimmed).toBe(false);
+    expect(result.coverage?.partial).toBe(true);
+    expect(result.coverage?.truncatedFiles).toEqual([
+      {
+        fileName: 'large.ts',
+        filePath: 'src/large.ts',
+        originalBytes: 33 * 1024,
+        includedBytes: 32 * 1024,
+        limitBytes: 32 * 1024,
+      },
+    ]);
+
+    const fileNotice = result.notices?.find((n) => n.kind === 'file-truncated');
+    expect(fileNotice).toBeDefined();
+    expect(fileNotice?.severity).toBe('warning');
+    expect(fileNotice?.message).toContain('src/large.ts');
+    expect(fileNotice?.message).toContain('33 KiB');
+    expect(fileNotice?.message).toContain('32 KiB');
+    expect(result.notices?.some((n) => n.kind === 'history-trimmed')).toBe(false);
+    expect(result.notices?.some((n) => n.kind === 'chunks-omitted')).toBe(false);
+  });
+
+  it('keeps history trimming distinct from chunk omissions and file truncation', async () => {
+    const client: WorkflowClient = {
+      generate: vi.fn<WorkflowClient['generate']>(async (_messages, _limits, _token, onDelta) => {
+        onDelta('Short answer.');
+      }),
+    };
+
+    const registry = new WorkflowRegistry(client);
+    const longHistory = Array.from({ length: 12 }, (_, idx) => ({
+      role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: `Turn ${idx}: ${'history text '.repeat(40)}`,
+    }));
+
+    const result = await registry.run(
+      {
+        prompt: 'Follow-up question',
+        snapshot: makeSnapshot(),
+        history: longHistory,
+        deviceContext: { context: 768, exact: false },
+        limits: { maxContextTokens: 768, maxOutputTokens: 128 },
+      },
+      TOKEN_OK,
+    );
+
+    expect(result.trimmed).toBe(true);
+    expect(result.coverage?.historyTrimmed).toBe(true);
+    expect(result.coverage?.partial).toBe(false);
+    expect(result.coverage?.truncatedFiles).toEqual([]);
+    expect(result.coverage?.chunks).toBeUndefined();
+    expect(result.notices).toEqual([
+      {
+        kind: 'history-trimmed',
+        severity: 'info',
+        message: 'Earlier conversation turns were trimmed to fit the context window.',
+      },
+    ]);
+  });
 });

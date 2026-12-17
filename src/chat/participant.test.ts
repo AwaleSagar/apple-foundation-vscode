@@ -593,17 +593,18 @@ describe('registerChatParticipant', () => {
         `+++ b/src/f${i}.ts`,
         '@@ -1,2 +1,3 @@',
         ' const a = 1;',
-        `+const x${i} = ${i}; // ${'long diff padding '.repeat(25)}`,
+        `+const x${i} = ${i}; // ${'long diff padding '.repeat(6)}`,
       ].join('\n'),
     ).join('\n');
 
     try {
-      let call = 0;
       const client = {
-        status: vi.fn().mockResolvedValue({ context: 768, exact: false }),
-        generate: vi.fn(async (_messages, _limits, _token, onDelta) => {
-          call += 1;
-          onDelta(call <= 4 ? '- update file' : 'feat: update module files');
+        status: vi.fn().mockResolvedValue({ context: 1200, exact: false }),
+        generate: vi.fn(async (messages, _limits, _token, onDelta) => {
+          const userMsg = messages.at(-1)?.content ?? '';
+          onDelta(
+            userMsg.includes('Diff summaries:') ? 'feat: update module files' : '- update file',
+          );
         }),
       } as unknown as NativeClient;
 
@@ -644,6 +645,110 @@ describe('registerChatParticipant', () => {
       ).toEqual([{ prompt: '', command: 'fix', label: 'Propose fix' }]);
     } finally {
       mockGitDiff = undefined;
+    }
+  });
+
+  it('surfaces honest partial-review warning for 10-chunk /review without attributing it to history trimming', async () => {
+    mockGitDiff = Array.from({ length: 10 }, (_, i) =>
+      [
+        `diff --git a/src/f${i}.ts b/src/f${i}.ts`,
+        `--- a/src/f${i}.ts`,
+        `+++ b/src/f${i}.ts`,
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        `+const x${i} = ${i}; // ${'long diff padding '.repeat(6)}`,
+      ].join('\n'),
+    ).join('\n');
+
+    try {
+      const client = {
+        status: vi.fn().mockResolvedValue({ context: 1200, exact: false }),
+        generate: vi.fn(async (messages, _limits, _token, onDelta) => {
+          const userMsg = messages.at(-1)?.content ?? '';
+          if (userMsg.includes('Chunk findings:')) {
+            onDelta('No issues found in staged changes.');
+          } else {
+            onDelta('No issues in this chunk.');
+          }
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const emitted: string[] = [];
+      const progress: string[] = [];
+      const result = await registeredHandler?.(
+        { command: 'review', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        {
+          markdown: (v: string) => emitted.push(v),
+          progress: (p: string) => progress.push(p),
+        } as unknown as vscode.ChatResponseStream,
+        new vscode.CancellationTokenSource().token,
+      );
+
+      expect(result).toEqual({ metadata: { command: 'review' } });
+      const output = emitted.join('');
+      expect(output).toContain('8 of 10');
+      expect(output).toContain('src/f8.ts');
+      expect(output).toContain('src/f9.ts');
+      expect(output).not.toContain('No issues found in staged changes.');
+      expect(progress.some((p) => /Trimmed earlier turns/i.test(p))).toBe(false);
+    } finally {
+      mockGitDiff = undefined;
+    }
+  });
+
+  it('surfaces a separate file-truncation warning in /summarize for a 33 KiB active file', async () => {
+    const bigFileContent = 'const value = 42;\n'.repeat(1900); // ~34.2 KiB (> 32 KiB)
+    mockActiveTextEditor = {
+      selection: {
+        isEmpty: true,
+        active: { line: 0, character: 0 },
+        start: { line: 0, character: 0 },
+        end: { line: 0, character: 0 },
+      },
+      document: {
+        uri: {
+          scheme: 'file',
+          path: '/workspace/src/[open](command:example).huge.ts',
+          fsPath: '/workspace/src/[open](command:example).huge.ts',
+          toString: () => 'file:///workspace/src/[open](command:example).huge.ts',
+        },
+        fileName: '/workspace/src/[open](command:example).huge.ts',
+        languageId: 'typescript',
+        getText: () => bigFileContent,
+      },
+    } as unknown as vscode.TextEditor;
+
+    try {
+      const client = {
+        status: vi.fn().mockResolvedValue({ context: 65536, exact: false }),
+        generate: vi.fn(async (_messages, _limits, _token, onDelta) => {
+          onDelta('Summarizes constants.\n\n**Key symbols**\n- `value`');
+        }),
+      } as unknown as NativeClient;
+
+      registerChatParticipant(client);
+      const emitted: string[] = [];
+      const progress: string[] = [];
+      const result = await registeredHandler?.(
+        { command: 'summarize', prompt: '' } as vscode.ChatRequest,
+        { history: [] } as unknown as vscode.ChatContext,
+        {
+          markdown: (v: string) => emitted.push(v),
+          progress: (p: string) => progress.push(p),
+        } as unknown as vscode.ChatResponseStream,
+        new vscode.CancellationTokenSource().token,
+      );
+
+      expect(result).toEqual({ metadata: { command: 'summarize' } });
+      const output = emitted.join('');
+      expect(output).toContain('Input file truncated');
+      expect(output).toContain('huge.ts');
+      expect(output).not.toContain('](command:example)');
+      expect(progress.some((p) => /Trimmed earlier turns/i.test(p))).toBe(false);
+    } finally {
+      mockActiveTextEditor = undefined;
     }
   });
 });

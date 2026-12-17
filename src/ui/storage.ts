@@ -3,7 +3,7 @@ import type { PinDescriptor } from '../context/pins';
 import type { LineRange } from '../context/types';
 import { type HistoryTurn, takeRecentHistory } from '../core/history';
 import type { FollowUpAction, OutputFormat, WorkflowId } from '../workflows/types';
-import type { ExchangeView, ReplyStats } from './protocol';
+import type { ExchangeView, ReplyStats, TurnNoticeKind, TurnNoticeView } from './protocol';
 
 export const CONVERSATIONS_STORAGE_KEY = 'appleFoundation.localChat.conversations.v1';
 export const ACTIVE_ID_STORAGE_KEY = 'appleFoundation.localChat.activeId.v1';
@@ -47,6 +47,14 @@ const VALID_WORKFLOW_IDS = new Set<WorkflowId>([
 ]);
 
 const VALID_OUTPUT_FORMATS = new Set<OutputFormat>(['markdown', 'code', 'text']);
+const VALID_NOTICE_KINDS = new Set<TurnNoticeKind>([
+  'chunkCoverage',
+  'fileTruncated',
+  'historyTrimmed',
+  'info',
+  'warning',
+  'error',
+]);
 const VALID_FOLLOWUP_WHENS = new Set<NonNullable<FollowUpAction['when']>>([
   'always',
   'has-selection',
@@ -167,6 +175,58 @@ function sanitizeFollowUps(raw: unknown): readonly FollowUpAction[] | undefined 
   return result.length > 0 ? result : undefined;
 }
 
+function sanitizeNotices(raw: unknown): readonly TurnNoticeView[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const result: TurnNoticeView[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const kind = entry['kind'];
+    const text = entry['text'];
+    if (
+      typeof kind !== 'string' ||
+      !VALID_NOTICE_KINDS.has(kind as TurnNoticeKind) ||
+      typeof text !== 'string' ||
+      !text
+    ) {
+      continue;
+    }
+    const detail = optionalString(entry['detail']);
+    const processedChunks = isFiniteNonNegativeNumber(entry['processedChunks'])
+      ? Math.floor(entry['processedChunks'])
+      : undefined;
+    const availableChunks = isFiniteNonNegativeNumber(entry['availableChunks'])
+      ? Math.floor(entry['availableChunks'])
+      : undefined;
+    const omittedChunks = isFiniteNonNegativeNumber(entry['omittedChunks'])
+      ? Math.floor(entry['omittedChunks'])
+      : undefined;
+    const rawLabels = entry['omittedLabels'];
+    const omittedLabels = Array.isArray(rawLabels)
+      ? rawLabels.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(0, 12)
+      : undefined;
+    const originalBytes = isFiniteNonNegativeNumber(entry['originalBytes'])
+      ? Math.floor(entry['originalBytes'])
+      : undefined;
+    const includedBytes = isFiniteNonNegativeNumber(entry['includedBytes'])
+      ? Math.floor(entry['includedBytes'])
+      : undefined;
+    const fileName = optionalString(entry['fileName']);
+    result.push({
+      kind: kind as TurnNoticeKind,
+      text,
+      ...(detail !== undefined ? { detail } : {}),
+      ...(processedChunks !== undefined ? { processedChunks } : {}),
+      ...(availableChunks !== undefined ? { availableChunks } : {}),
+      ...(omittedChunks !== undefined ? { omittedChunks } : {}),
+      ...(omittedLabels && omittedLabels.length > 0 ? { omittedLabels } : {}),
+      ...(originalBytes !== undefined ? { originalBytes } : {}),
+      ...(includedBytes !== undefined ? { includedBytes } : {}),
+      ...(fileName !== undefined ? { fileName } : {}),
+    });
+  }
+  return result.length > 0 ? result : undefined;
+}
+
 function sanitizeExchange(raw: unknown): ExchangeView | undefined {
   if (!isRecord(raw)) return undefined;
   const id = raw['id'];
@@ -185,6 +245,7 @@ function sanitizeExchange(raw: unknown): ExchangeView | undefined {
     return undefined;
   }
   const workflowId = isWorkflowId(raw['workflowId']) ? raw['workflowId'] : undefined;
+  const notices = sanitizeNotices(raw['notices']);
   const stats = sanitizeReplyStats(raw['stats']);
   const followUps = sanitizeFollowUps(raw['followUps']);
   return {
@@ -194,6 +255,7 @@ function sanitizeExchange(raw: unknown): ExchangeView | undefined {
     user,
     assistant,
     notice,
+    ...(notices !== undefined ? { notices } : {}),
     ...(stats !== undefined ? { stats } : {}),
     ...(followUps !== undefined ? { followUps } : {}),
   };
@@ -448,17 +510,19 @@ export function enforceConversationBounds(
       if (
         trimmedAssistant === only.assistant &&
         trimmedUser === only.user &&
-        trimmedNotice === only.notice
+        trimmedNotice === only.notice &&
+        only.notices === undefined &&
+        only.followUps === undefined
       ) {
         turns = [];
       } else {
+        const { notices: _droppedNotices, followUps: _droppedFollowUps, ...rest } = only;
         turns = [
           {
-            ...only,
+            ...rest,
             user: trimmedUser,
             assistant: trimmedAssistant,
             notice: trimmedNotice,
-            ...(only.followUps !== undefined ? { followUps: undefined } : {}),
           },
         ];
       }

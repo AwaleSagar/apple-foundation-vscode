@@ -4,22 +4,29 @@
 
 Open **Local Chat** in the Activity Bar, or run **Local Chat: Open Local Chat** from the Command Palette. Press **Enter** to send and **Shift+Enter** to add a line break. Choose **Stop reply** or press **Escape** in the sidebar to interrupt a reply.
 
-An empty chat offers quick-start actions including **Explain selection**, **Document selection**, **Fix problem at cursor** (when a diagnostic is at the cursor), **Review staged changes** (when staged changes exist), and **Draft commit message**. Type `/` in the composer to open the command palette for all 9 built-in workflows and any custom prompts configured in user settings or trusted workspaces.
+An empty chat suggests actions based on your open file, selection, cursor diagnostics and staged changes. Choose **Browse commands** or type `/` to see the nine built-in workflows and your custom prompts.
 
 Each reply shows on-device timing metadata (`On-device`, first-token latency, output throughput, and chunk count when map-reduce ran), a **Regenerate** button, and contextual follow-up actions. Code blocks inside replies include **Copy**, **Insert** (at the active editor cursor or selection), and **Apply diff** (opening a side-by-side proposal diff).
 
-### Conversation persistence and clearing history
+### Conversation persistence, temporary chat, and clearing history
 
-Conversation turns, drafts, and pinned context descriptors are stored locally on your machine in VS Code workspace storage (`workspaceState`). Storage is strictly bounded (`20` conversations per workspace, `40` turns per conversation, `64,000` characters per conversation, `512,000` characters total), with oldest inactive conversations evicted automatically when limits are reached.
+Local Chat saves conversations, drafts and pins in VS Code workspace storage on your Mac. The history button opens saved conversations. The **+** button starts a new saved chat. Run **Local Chat: Clear Local Chat history** to clear the current workspace. See [storage limits and pin contents](../SECURITY.md#local-storage-and-retention).
 
-- Use the topbar conversation switcher, **New Local Chat** (**+**), and **Delete** controls to switch between or remove individual conversations.
-- Run **Local Chat: Clear Local Chat history** (`appleFoundation.clearHistory`) from the Command Palette or the sidebar view’s **…** menu to wipe all saved conversations, drafts, and pinned items from local workspace storage for the current workspace.
+To work without saving chat history, choose the dashed chat icon in the header. The **Temporary** banner stays visible while you work. Switching conversations or reloading the window discards temporary messages, drafts and pins. Edits you apply to files remain in the editor.
 
-### Context chips and token budget meter
+### Choose context and find related code
 
-To keep the on-device context window focused, free-form chat enables **only your active selection and cursor diagnostics** by default. Additional context—cursor-centred excerpt, symbol outline, file diagnostics, terminal output, staged diff, and unstaged diff—appears as collapsed available chips that you can toggle on or pin with **+ Pin** (or **Local Chat: Pin context to Local Chat**). Workflows automatically enable the context sources required for that task.
+Free-form chat starts with your active selection and cursor diagnostics. Use the context controls above the composer to inspect an excerpt, enable more sources or pin a snapshot. Workflows automatically include context needed for their task.
 
-While you type, the budget meter shows a conservative UTF-8 estimate of input usage against the active window. When idle or on send on macOS 26.4 and later, Local Chat refines that count with Apple’s on-device tokenizer and caches counts by content hash. Large staged diffs (`/commit`, `/review`) and large files (`/summarize`) automatically split on file, hunk, or symbol boundaries and run sequential map-reduce with `"Summarizing chunk k of n"` progress updates.
+In a trusted local workspace, put the cursor on a symbol and click **Related**. Local Chat asks VS Code for definitions, references, symbols and matching tests or implementation files. Results depend on the language tools installed. Review each location and its reason, then click **Pin** to include it. Discovery does not send the chat draft to language providers. See [discovery limits](../SECURITY.md#workspace-trust-and-related-code-discovery).
+
+### Check how much was reviewed
+
+The input meter estimates token use as you type and refines the count using Apple’s tokenizer on macOS 26.4 or later. Check the notices under a reply before relying on it.
+
+- **Partial coverage** shows how many chunks were processed and identifies skipped material. For example, a review of 8 of 10 chunks leaves two unchecked. Stage smaller groups of changes to review the rest. Reviews and commit messages process up to eight chunks, file summaries up to twelve.
+- **File truncated** means only part of a file fit. The collector limits individual files to 32 KiB before splitting. Select a smaller section to focus on omitted lines.
+- **History trimmed** means earlier conversation turns were left out of the request.
 
 ## Editor, Source Control, and Terminal actions
 

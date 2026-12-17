@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as vscode from 'vscode';
-import { ContextCollector } from './collectors';
+import { ContextCollector, MAX_FILE_BYTES } from './collectors';
 import {
   getRepoChangeSummary,
   getStagedDiff,
@@ -700,5 +700,80 @@ describe('ContextCollector, PinnedContextStore, TerminalObserver, and git', () =
     expect(pinnedTerm?.content).toBe('Error: boom');
     expect(outline?.enabled).toBe(true);
     expect(outline?.content).toContain('method run (L2) [cursor]');
+  });
+
+  it('exposes typed file truncation metadata when an active file exceeds 32 KiB (33 KiB file)', async () => {
+    const uri = vscode.Uri.file('/workspace/src/large.ts');
+    const oversizedBytes = 33 * 1024;
+    const largeText = 'a'.repeat(oversizedBytes);
+    mutableWindow.activeTextEditor = makeEditor({
+      uri,
+      text: largeText,
+      selection: new vscode.Selection(0, 0, 0, 0),
+    });
+
+    const collector = new ContextCollector();
+    const snapshot = await collector.collect({ enabledKinds: ['file'] });
+    const fileItem = snapshot.items.find((item) => item.id === 'auto:file');
+
+    expect(fileItem).toBeDefined();
+    expect(fileItem?.detail).toContain('(truncated)');
+    expect(fileItem?.content).toContain('[… truncated at 32 KiB …]');
+    expect(fileItem?.meta).toEqual({
+      kind: 'file',
+      truncated: true,
+      originalBytes: oversizedBytes,
+      includedBytes: MAX_FILE_BYTES,
+      limitBytes: MAX_FILE_BYTES,
+      fileName: 'large.ts',
+    });
+  });
+
+  it('marks active file metadata as non-truncated when within the 32 KiB cap', async () => {
+    const uri = vscode.Uri.file('/workspace/src/small.ts');
+    const smallText = 'export const x = 42;\n';
+    mutableWindow.activeTextEditor = makeEditor({
+      uri,
+      text: smallText,
+      selection: new vscode.Selection(0, 0, 0, 0),
+    });
+
+    const collector = new ContextCollector();
+    const snapshot = await collector.collect({ enabledKinds: ['file'] });
+    const fileItem = snapshot.items.find((item) => item.id === 'auto:file');
+
+    expect(fileItem?.meta).toEqual({
+      kind: 'file',
+      truncated: false,
+      originalBytes: Buffer.byteLength(smallText, 'utf8'),
+      includedBytes: Buffer.byteLength(smallText, 'utf8'),
+      limitBytes: MAX_FILE_BYTES,
+      fileName: 'small.ts',
+    });
+  });
+
+  it('exposes typed file truncation metadata on pinned files exceeding 32 KiB', async () => {
+    const uri = vscode.Uri.file('/workspace/src/pinnedLarge.ts');
+    const oversizedBytes = 33 * 1024;
+    const largeText = 'b'.repeat(oversizedBytes);
+    mutableWorkspace.openTextDocument = vi.fn().mockResolvedValue({
+      uri,
+      languageId: 'typescript',
+      getText: () => largeText,
+    });
+
+    const pins = new PinnedContextStore();
+    await pins.pinFile('conv-large', uri);
+    const items = await pins.resolveItems('conv-large');
+    expect(items).toHaveLength(1);
+    expect(items[0]?.detail).toContain('(truncated)');
+    expect(items[0]?.meta).toEqual({
+      kind: 'file',
+      truncated: true,
+      originalBytes: oversizedBytes,
+      includedBytes: MAX_PINNED_FILE_BYTES,
+      limitBytes: MAX_PINNED_FILE_BYTES,
+      fileName: 'pinnedLarge.ts',
+    });
   });
 });

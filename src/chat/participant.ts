@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { ContextCollector } from '../context';
 import { readLimits } from '../core/config';
 import type { NativeClient } from '../native/client';
-import { type PromptLibraryService, WorkflowRegistry } from '../workflows';
+import { type PromptLibraryService, type WorkflowNotice, WorkflowRegistry } from '../workflows';
 import { collectParticipantReferences } from './context';
 import { historyFromChatContext } from './historyFromVscode';
 
@@ -627,6 +627,8 @@ export function registerChatParticipant(
         const sanitizer = createMarkdownSanitizer((text) => stream.markdown(text));
         let reportedTrimmed = false;
 
+        let resultNotices: readonly WorkflowNotice[] = [];
+
         try {
           const result = await workflows.run(
             {
@@ -649,6 +651,7 @@ export function registerChatParticipant(
             },
             token,
           );
+          resultNotices = result.notices ?? [];
 
           if (!isStreaming) {
             if (spec?.id === 'doc' || spec?.id === 'tests') {
@@ -680,6 +683,16 @@ export function registerChatParticipant(
           if (isStreaming) {
             sanitizer.flush();
           }
+        }
+
+        const warningNotices = resultNotices.filter((notice) => notice.severity === 'warning');
+        if (warningNotices.length > 0) {
+          for (const notice of warningNotices) {
+            stream.progress?.(notice.message);
+          }
+          const block = warningNotices.map((notice) => `> ${notice.message}`).join('\n');
+          // Coverage labels can include untrusted file names from a Git diff.
+          stream.markdown(sanitizeParticipantMarkdown(`\n\n${block}`));
         }
 
         return { metadata: { command: request.command } };

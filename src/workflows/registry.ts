@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import type * as vscode from 'vscode';
 import {
   type ContextItem,
@@ -14,6 +15,7 @@ import {
   DEFAULT_MAX_CHUNKS,
   type DocumentSymbolRange,
   mapReduce,
+  type OmittedChunkInfo,
   splitIntoChunks,
 } from './chunking';
 import { renderPromptTemplate, templateVarsFromSnapshot } from './promptLibrary';
@@ -32,12 +34,16 @@ import {
   WORKFLOW_LIST,
 } from './prompts';
 import type {
+  ChunkCoverage,
   FollowUpAction,
   OutputFormat,
   PostProcessResult,
   PromptLibraryEntry,
   SlashCommandInfo,
+  TruncatedFileInfo,
+  WorkflowCoverage,
   WorkflowId,
+  WorkflowNotice,
   WorkflowPromptInput,
   WorkflowResult,
   WorkflowRunOptions,
@@ -63,6 +69,155 @@ export interface WorkflowRegistryDependencies {
 }
 
 const BUFFERED_WORKFLOWS = new Set<WorkflowId>(['doc', 'commit', 'fix', 'review', 'tests', 'name']);
+const DEFAULT_FILE_TRUNCATION_LIMIT_BYTES = 32 * 1024;
+const FILE_TRUNCATION_MARKER = '[… truncated at 32 KiB …]';
+
+function formatKiB(bytes: number): string {
+  const kib = bytes / 1024;
+  return Number.isInteger(kib) ? `${kib} KiB` : `${kib.toFixed(1)} KiB`;
+}
+
+function formatOmittedChunkLabels(
+  omittedChunks: readonly OmittedChunkInfo[],
+  kind: 'diff' | 'source' | 'text',
+): string[] {
+  const labelCounts = new Map<string, number>();
+  for (const chunk of omittedChunks) {
+    labelCounts.set(chunk.label, (labelCounts.get(chunk.label) ?? 0) + 1);
+  }
+  return omittedChunks.map((chunk) => {
+    const repeated = (labelCounts.get(chunk.label) ?? 0) > 1;
+    if (kind === 'diff') {
+      return repeated ? `${chunk.label} (L${chunk.startLine}-L${chunk.endLine})` : chunk.label;
+    }
+    const isGeneric = chunk.label === 'source' || chunk.label === 'text';
+    if (isGeneric) {
+      return `L${chunk.startLine}-L${chunk.endLine}`;
+    }
+    return `${chunk.label} (L${chunk.startLine}-L${chunk.endLine})`;
+  });
+}
+
+function summarizeOmittedLabels(labels: readonly string[]): string {
+  if (labels.length === 0) return '';
+  if (labels.length <= 3) return labels.join(', ');
+  const shown = labels.slice(0, 3).join(', ');
+  const remaining = labels.length - 3;
+  return `${shown}, and ${remaining} more`;
+}
+
+function detectTruncatedFiles(
+  packed: PackedContext,
+  extraCandidates: readonly ContextItem[] = [],
+  mapReduceTargetId?: string,
+): TruncatedFileInfo[] {
+  const seen = new Set<string>();
+  const truncatedFiles: TruncatedFileInfo[] = [];
+
+  const record = (info: TruncatedFileInfo) => {
+    const key = info.filePath || info.fileName;
+    if (seen.has(key)) return;
+    seen.add(key);
+    truncatedFiles.push(info);
+  };
+
+  const inspectItem = (item: ContextItem) => {
+    if (item.kind !== 'file') return;
+    const filePath = item.filePath ?? item.label;
+    if (item.meta?.kind === 'file' && item.meta.truncated) {
+      record({
+        fileName: item.meta.fileName ?? basename(filePath),
+        filePath,
+        originalBytes: item.meta.originalBytes,
+        includedBytes: item.meta.includedBytes,
+        limitBytes: item.meta.limitBytes,
+      });
+      return;
+    }
+    if (item.content.includes(FILE_TRUNCATION_MARKER) || item.detail?.includes('(truncated)')) {
+      record({
+        fileName: basename(filePath),
+        filePath,
+        includedBytes: Buffer.byteLength(item.content, 'utf8'),
+        limitBytes: DEFAULT_FILE_TRUNCATION_LIMIT_BYTES,
+      });
+    }
+  };
+
+  for (const item of extraCandidates) {
+    inspectItem(item);
+  }
+  for (const entry of packed.included) {
+    inspectItem(entry.item);
+    if (entry.item.kind === 'file' && entry.truncated && entry.item.id !== mapReduceTargetId) {
+      const filePath = entry.item.filePath ?? entry.item.label;
+      record({
+        fileName: basename(filePath),
+        filePath,
+        originalBytes: Buffer.byteLength(entry.item.content, 'utf8'),
+        includedBytes: Buffer.byteLength(entry.includedContent, 'utf8'),
+      });
+    }
+  }
+
+  return truncatedFiles;
+}
+
+function buildWorkflowNotices(
+  workflowId: WorkflowId | undefined,
+  coverage: WorkflowCoverage,
+): WorkflowNotice[] {
+  const notices: WorkflowNotice[] = [];
+
+  if (coverage.chunks) {
+    const { processed, available, omitted, omittedLabels } = coverage.chunks;
+    if (omitted > 0) {
+      const summary = summarizeOmittedLabels(omittedLabels);
+      const omittedDetail = summary ? `${omitted} omitted: ${summary}` : `${omitted} omitted`;
+      const message =
+        workflowId === 'review'
+          ? `Partial review: reviewed ${processed} of ${available} chunks (${omittedDetail}).`
+          : workflowId === 'commit'
+            ? `Partial diff: analyzed ${processed} of ${available} chunks (${omittedDetail}).`
+            : workflowId === 'summarize'
+              ? `Partial summary: summarized ${processed} of ${available} chunks (${omittedDetail}).`
+              : `Analyzed ${processed} of ${available} chunks (${omittedDetail}).`;
+      notices.push({ kind: 'chunks-omitted', severity: 'warning', message });
+    } else {
+      const unit = processed === 1 ? 'chunk' : 'chunks';
+      const message =
+        workflowId === 'review'
+          ? `Reviewed all ${processed} ${unit}.`
+          : workflowId === 'commit'
+            ? `Analyzed all ${processed} ${unit}.`
+            : `Summarized all ${processed} ${unit}.`;
+      notices.push({ kind: 'chunks-complete', severity: 'info', message });
+    }
+  }
+
+  for (const file of coverage.truncatedFiles) {
+    const limit = file.limitBytes ?? file.includedBytes;
+    const message =
+      file.originalBytes !== undefined && limit !== undefined
+        ? `Input file truncated: ${file.filePath} (${formatKiB(file.originalBytes)} exceeded the ${formatKiB(limit)} limit; only the first ${formatKiB(file.includedBytes ?? limit)} was analyzed).`
+        : `Input file truncated: ${file.filePath} was truncated before analysis.`;
+    notices.push({ kind: 'file-truncated', severity: 'warning', message });
+  }
+
+  if (coverage.historyTrimmed) {
+    notices.push({
+      kind: 'history-trimmed',
+      severity: 'info',
+      message: 'Earlier conversation turns were trimmed to fit the context window.',
+    });
+  }
+
+  return notices;
+}
+
+export function formatWorkflowNotices(notices: readonly WorkflowNotice[]): string {
+  return notices.map((notice) => notice.message).join(' ');
+}
 
 function normalizeLimits(
   limits: { readonly maxContextTokens: number; readonly maxOutputTokens: number },
@@ -627,7 +782,10 @@ export class WorkflowRegistry {
 
     const startTime = performance.now();
     let firstTokenTime: number | undefined;
-    let trimmed = packed.historyTrimmed;
+    const historyTrimmed = packed.historyTrimmed;
+    if (historyTrimmed) {
+      options.onTrimmed?.();
+    }
     const maxChunks =
       spec.id === 'commit'
         ? DEFAULT_MAX_CHUNKS.commit
@@ -638,6 +796,10 @@ export class WorkflowRegistry {
       256,
       Math.floor(window.inputBudget * (deviceContext.exact ? 2.2 : 0.6)),
     );
+    const partialReviewCoverage =
+      spec.id === 'review' && chunks.length > maxChunks
+        ? { processed: maxChunks, available: chunks.length }
+        : undefined;
 
     const streamReduce = spec.id === 'summarize';
     let reducedCombined = '';
@@ -662,10 +824,6 @@ export class WorkflowRegistry {
           (delta) => {
             chunkReply += delta;
           },
-          () => {
-            trimmed = true;
-            options.onTrimmed?.();
-          },
         );
         return chunkReply.trim();
       },
@@ -677,25 +835,16 @@ export class WorkflowRegistry {
           spec.id === 'commit'
             ? buildCommitReduceMessages(combined, promptText, includeCommitBody)
             : spec.id === 'review'
-              ? buildReviewReduceMessages(combined, promptText)
+              ? buildReviewReduceMessages(combined, promptText, partialReviewCoverage)
               : buildSummarizeReduceMessages(combined, snapshot.fileName, promptText);
         let reduced = '';
-        await this.client.generate(
-          reduceMessages,
-          limits,
-          token,
-          (delta) => {
-            if (firstTokenTime === undefined && delta.length > 0) {
-              firstTokenTime = performance.now();
-            }
-            reduced += delta;
-            if (streamReduce) options.onDelta?.(delta);
-          },
-          () => {
-            trimmed = true;
-            options.onTrimmed?.();
-          },
-        );
+        await this.client.generate(reduceMessages, limits, token, (delta) => {
+          if (firstTokenTime === undefined && delta.length > 0) {
+            firstTokenTime = performance.now();
+          }
+          reduced += delta;
+          if (streamReduce) options.onDelta?.(delta);
+        });
         return reduced;
       },
     });
@@ -714,10 +863,10 @@ export class WorkflowRegistry {
       spec.id === 'commit'
         ? buildCommitReduceMessages(reducedCombined, promptText, includeCommitBody)
         : spec.id === 'review'
-          ? buildReviewReduceMessages(reducedCombined, promptText)
+          ? buildReviewReduceMessages(reducedCombined, promptText, partialReviewCoverage)
           : buildSummarizeReduceMessages(reducedCombined, snapshot.fileName, promptText);
 
-    const { finalText, rawText, retried } = await this.finalizePostProcess(
+    const processedPost = await this.finalizePostProcess(
       spec,
       mr.output,
       reducePromptInput,
@@ -727,12 +876,44 @@ export class WorkflowRegistry {
       options,
       token,
     );
+    let finalText = processedPost.finalText;
+    const rawText = processedPost.rawText;
+    const retried = processedPost.retried;
+
+    if (
+      spec.id === 'review' &&
+      mr.truncatedChunks > 0 &&
+      /^no issues found(?: in staged changes)?\.?$/i.test(finalText.trim())
+    ) {
+      finalText = `No issues found in the first ${mr.chunkCount} of ${mr.totalChunks} reviewed chunks.`;
+    }
 
     const totalMs = Math.max(0, Math.round(performance.now() - startTime));
     const firstTokenMs =
       firstTokenTime !== undefined
         ? Math.max(0, Math.round(firstTokenTime - startTime))
         : undefined;
+
+    const omittedLabels = formatOmittedChunkLabels(
+      mr.omittedChunks,
+      spec.id === 'summarize' ? 'source' : 'diff',
+    );
+    const chunkCoverage: ChunkCoverage = {
+      processed: mr.chunkCount,
+      available: mr.totalChunks,
+      omitted: mr.truncatedChunks,
+      complete: mr.truncatedChunks === 0,
+      omittedChunks: mr.omittedChunks,
+      omittedLabels,
+    };
+    const truncatedFiles = detectTruncatedFiles(packed, [targetItem], targetItem.id);
+    const coverage: WorkflowCoverage = {
+      chunks: chunkCoverage,
+      truncatedFiles,
+      historyTrimmed,
+      partial: mr.truncatedChunks > 0 || truncatedFiles.length > 0,
+    };
+    const notices = buildWorkflowNotices(spec.id, coverage);
 
     return {
       workflowId: spec.id,
@@ -743,8 +924,12 @@ export class WorkflowRegistry {
       delivery: spec.defaultDelivery,
       chunked: true,
       chunkCount: mr.chunkCount,
+      availableChunkCount: mr.totalChunks,
+      omittedChunkCount: mr.truncatedChunks,
       retried,
-      trimmed: trimmed || mr.truncatedChunks > 0,
+      trimmed: historyTrimmed,
+      coverage,
+      notices,
       firstTokenMs,
       totalMs,
       tokensPerSec: computeTokensPerSec(rawText, totalMs),
@@ -827,6 +1012,13 @@ export class WorkflowRegistry {
         : undefined;
     const outputFormat: OutputFormat =
       spec?.outputFormat ?? customEntry?.outputFormat ?? 'markdown';
+    const truncatedFiles = detectTruncatedFiles(packed);
+    const coverage: WorkflowCoverage = {
+      truncatedFiles,
+      historyTrimmed: trimmed,
+      partial: truncatedFiles.length > 0,
+    };
+    const notices = buildWorkflowNotices(spec?.id, coverage);
 
     return {
       workflowId: spec?.id,
@@ -838,8 +1030,12 @@ export class WorkflowRegistry {
       delivery: spec?.defaultDelivery ?? 'chat',
       chunked: false,
       chunkCount: 1,
+      availableChunkCount: 1,
+      omittedChunkCount: 0,
       retried,
       trimmed,
+      coverage,
+      notices,
       firstTokenMs,
       totalMs,
       tokensPerSec: computeTokensPerSec(finalRawText, totalMs),

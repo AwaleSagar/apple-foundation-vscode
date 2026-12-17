@@ -50,6 +50,14 @@ export type ContextItemMeta =
       readonly kind: 'outline';
       readonly symbolCount: number;
       readonly enclosingSymbol?: string | undefined;
+    }
+  | {
+      readonly kind: 'file';
+      readonly truncated: boolean;
+      readonly originalBytes: number;
+      readonly includedBytes: number;
+      readonly limitBytes: number;
+      readonly fileName?: string | undefined;
     };
 
 export interface LineRange {

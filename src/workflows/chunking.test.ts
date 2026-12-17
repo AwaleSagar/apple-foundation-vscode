@@ -177,7 +177,16 @@ describe('mapReduce', () => {
 
     expect(seenOrder).toEqual([0, 1, 2]);
     expect(result.chunkCount).toBe(3);
+    expect(result.totalChunks).toBe(4);
     expect(result.truncatedChunks).toBe(1);
+    expect(result.omittedChunks).toEqual([
+      {
+        index: 3,
+        label: chunks[3]?.label,
+        startLine: chunks[3]?.startLine,
+        endLine: chunks[3]?.endLine,
+      },
+    ]);
     expect(result.output).toBe('final reduced output');
     expect(result.notice).toBe('Analyzed first 3 of 4 chunks to fit on-device limits.');
     expect(Buffer.byteLength(reducedInput, 'utf8')).toBeLessThanOrEqual(25);

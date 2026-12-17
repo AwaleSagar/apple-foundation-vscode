@@ -15,6 +15,27 @@ export interface ReplyStats {
   readonly onDevice: true;
 }
 
+export type TurnNoticeKind =
+  | 'chunkCoverage'
+  | 'fileTruncated'
+  | 'historyTrimmed'
+  | 'info'
+  | 'warning'
+  | 'error';
+
+export interface TurnNoticeView {
+  readonly kind: TurnNoticeKind;
+  readonly text: string;
+  readonly detail?: string | undefined;
+  readonly processedChunks?: number | undefined;
+  readonly availableChunks?: number | undefined;
+  readonly omittedChunks?: number | undefined;
+  readonly omittedLabels?: readonly string[] | undefined;
+  readonly originalBytes?: number | undefined;
+  readonly includedBytes?: number | undefined;
+  readonly fileName?: string | undefined;
+}
+
 export interface ExchangeView {
   readonly id: string;
   readonly format: OutputFormat;
@@ -22,6 +43,7 @@ export interface ExchangeView {
   readonly user: string;
   readonly assistant: string;
   readonly notice: string;
+  readonly notices?: readonly TurnNoticeView[] | undefined;
   readonly stats?: ReplyStats | undefined;
   readonly followUps?: readonly FollowUpAction[] | undefined;
 }
@@ -32,11 +54,31 @@ export interface ContextChipView {
   readonly source: ContextSource;
   readonly label: string;
   readonly detail?: string | undefined;
+  readonly preview?: string | undefined;
   readonly tokens: number;
   readonly exact: boolean;
   readonly pinned: boolean;
   readonly enabled: boolean;
   readonly lazy?: boolean | undefined;
+  readonly truncated?: boolean | undefined;
+}
+
+export type RelatedCodeStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'unavailable' | 'error';
+
+export interface RelatedCodeCandidateView {
+  readonly id: string;
+  readonly label: string;
+  readonly relativePath: string;
+  readonly line?: number | undefined;
+  readonly endLine?: number | undefined;
+  readonly reason: string;
+  readonly pinned: boolean;
+}
+
+export interface RelatedCodeStateView {
+  readonly status: RelatedCodeStatus;
+  readonly message?: string | undefined;
+  readonly candidates: readonly RelatedCodeCandidateView[];
 }
 
 export interface ContextBudgetView {
@@ -53,6 +95,7 @@ export interface ConversationSummary {
   readonly title: string;
   readonly updatedAt: number;
   readonly turnCount: number;
+  readonly temporary?: boolean | undefined;
 }
 
 export const MAX_WEBVIEW_PAYLOAD_BYTES = 1_048_576;
@@ -96,8 +139,15 @@ export type WebviewToHostMessage =
       readonly languageId?: string | undefined;
     }
   | { readonly type: 'switchConversation'; readonly id: string }
-  | { readonly type: 'newConversation' }
+  | { readonly type: 'newConversation'; readonly temporary?: boolean | undefined }
   | { readonly type: 'deleteConversation'; readonly id: string }
+  | { readonly type: 'findRelatedCode'; readonly conversationId: string }
+  | {
+      readonly type: 'pinRelatedCode';
+      readonly conversationId: string;
+      readonly candidateId: string;
+    }
+  | { readonly type: 'dismissRelatedCode'; readonly conversationId: string }
   | {
       readonly type: 'followUp';
       readonly conversationId: string;
@@ -173,8 +223,13 @@ export function parseWebviewToHostMessage(raw: unknown): WebviewToHostMessage | 
   switch (type) {
     case 'ready':
       return { type: 'ready' };
-    case 'newConversation':
-      return { type: 'newConversation' };
+    case 'newConversation': {
+      const temporary = raw['temporary'];
+      if (temporary !== undefined && typeof temporary !== 'boolean') return undefined;
+      return temporary !== undefined
+        ? { type: 'newConversation', temporary }
+        : { type: 'newConversation' };
+    }
     case 'switchConversation':
     case 'deleteConversation': {
       const id = readBoundedString(raw['id'], MAX_WEBVIEW_ID_BYTES);
@@ -199,7 +254,13 @@ export function parseWebviewToHostMessage(raw: unknown): WebviewToHostMessage | 
     }
     case 'stop':
     case 'regenerate':
+    case 'findRelatedCode':
+    case 'dismissRelatedCode':
       return { type, conversationId };
+    case 'pinRelatedCode': {
+      const candidateId = readBoundedString(raw['candidateId'], MAX_WEBVIEW_ID_BYTES);
+      return candidateId ? { type, conversationId, candidateId } : undefined;
+    }
     case 'toggleContext': {
       const itemId = readBoundedString(raw['itemId'], MAX_WEBVIEW_ID_BYTES);
       const enabled = raw['enabled'];
@@ -269,6 +330,8 @@ export type HostToWebviewMessage =
       readonly budget: ContextBudgetView | undefined;
       readonly slashCommands: readonly SlashCommandInfo[];
       readonly conversations: readonly ConversationSummary[];
+      readonly temporary: boolean;
+      readonly relatedCode?: RelatedCodeStateView | undefined;
       readonly canInsertOrApply: boolean;
       readonly hasCursorDiagnostic?: boolean | undefined;
       readonly hasStagedChanges?: boolean | undefined;

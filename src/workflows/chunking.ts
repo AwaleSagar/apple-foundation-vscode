@@ -55,10 +55,19 @@ export interface MapReduceOptions<TChunkResult> {
   ) => Promise<string>;
 }
 
+export interface OmittedChunkInfo {
+  readonly index: number;
+  readonly label: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
 export interface MapReduceResult<TChunkResult> {
   readonly output: string;
   readonly chunkCount: number;
+  readonly totalChunks: number;
   readonly truncatedChunks: number;
+  readonly omittedChunks: readonly OmittedChunkInfo[];
   readonly mapResults: readonly TChunkResult[];
   readonly notice: string;
 }
@@ -741,7 +750,14 @@ export async function mapReduce<TChunkResult>(
   const maxChunks = Math.max(1, Math.floor(options.maxChunks ?? DEFAULT_MAX_CHUNKS.default));
   const totalAvailable = options.chunks.length;
   const selected = options.chunks.slice(0, maxChunks);
-  const truncatedChunks = Math.max(0, totalAvailable - selected.length);
+  const omitted = options.chunks.slice(maxChunks);
+  const truncatedChunks = omitted.length;
+  const omittedChunks: OmittedChunkInfo[] = omitted.map((chunk) => ({
+    index: chunk.index,
+    label: chunk.label,
+    startLine: chunk.startLine,
+    endLine: chunk.endLine,
+  }));
 
   if (selected.length === 0) {
     options.onProgress?.({
@@ -757,7 +773,9 @@ export async function mapReduce<TChunkResult>(
     return {
       output,
       chunkCount: 0,
+      totalChunks: 0,
       truncatedChunks: 0,
+      omittedChunks: [],
       mapResults: [],
       notice: '',
     };
@@ -816,7 +834,9 @@ export async function mapReduce<TChunkResult>(
   return {
     output,
     chunkCount: selected.length,
+    totalChunks: totalAvailable,
     truncatedChunks,
+    omittedChunks,
     mapResults,
     notice,
   };

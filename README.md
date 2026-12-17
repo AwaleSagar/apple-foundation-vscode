@@ -14,8 +14,9 @@ You’ll need VS Code 1.104 or later and an Apple Intelligence–eligible Mac ru
 
 ## Work with code
 
-- **Sidebar chat & context controls** — Toggle or pin context chips (selection, cursor excerpt, symbol outline, diagnostics, terminal output, and staged/unstaged diffs), inspect the live input budget meter, switch between saved workspace conversations, insert or apply diff previews directly from code blocks, and regenerate replies. Conversations are stored locally in VS Code workspace storage and can be wiped at any time with **Local Chat: Clear Local Chat history**.
-- **Slash workflows & custom prompts** — Use `/explain`, `/doc`, `/commit`, `/fix`, `/review`, `/tests`, `/name`, `/explain-error`, and `/summarize` in the sidebar or `@apple` in VS Code Chat, or define reusable prompts via `appleFoundation.prompts` and `.localchat/prompts/*.md` in trusted workspaces. Large diffs and files are summarized sequentially via bounded chunked map-reduce.
+- **Chat on your Mac** — Switch between saved conversations or start a temporary chat with the dashed chat icon. Temporary chats disappear when you switch conversations or reload the window.
+- **Choose context** — Inspect a selection, diagnostics, terminal output or Git diff before sending. Click **Related** in a trusted local workspace to find definitions, references and tests. You choose what to pin.
+- **Run a workflow** — Choose **Browse commands** or type `/` for all nine workflows and custom prompts. Large reviews and summaries show skipped chunks, shortened files and trimmed history separately.
 - **Diagnostic QuickFixes** — Choose **Fix with Local Chat** (writable files) or **Explain problem with Local Chat** from the editor lightbulb or **Local Chat** context menu.
 - **Edit Inline** — Select code to rewrite, or place the cursor where you want new code. Press **⌘K**, then **⇧E**, and describe the change. **⌘Enter** previews the edit. In the proposal, **⌘Enter** applies it and **Escape** discards it.
 - **Open Local Chat** — From the editor, press **⌘K**, then **⇧L** to open the sidebar.

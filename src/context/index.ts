@@ -2,6 +2,7 @@ export {
   type CollectContextOptions,
   ContextCollector,
   type ContextCollectorDependencies,
+  MAX_FILE_BYTES,
 } from './collectors';
 export { formatDiffSummary, parseUnifiedDiffStats, type UnifiedDiffStats } from './diff';
 export {
@@ -40,6 +41,25 @@ export {
   type PinDescriptor,
   PinnedContextStore,
 } from './pins';
+export {
+  DEFAULT_MAX_RELATED_CANDIDATES,
+  DEFAULT_MAX_RELATED_FILE_BYTES,
+  DEFAULT_RELATED_TIMEOUT_MS,
+  type FindRelatedCodeOptions,
+  findRelatedCode,
+  isExcludedGeneratedPath,
+  isSecretPath,
+  MAX_RELATED_CANDIDATES,
+  matchesGlobPattern,
+  pinRelatedCandidate,
+  type RelatedCodeCandidate,
+  type RelatedCodeCategory,
+  type RelatedCodeDependencies,
+  type RelatedCodePinKind,
+  type RelatedCodeResult,
+  type RelatedCodeStatus,
+  type RelatedCodeUnavailableReason,
+} from './related';
 export {
   type DocumentSymbolLike,
   type FormattedSymbolOutline,
