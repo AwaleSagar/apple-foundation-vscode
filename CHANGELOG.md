@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+### Minor Changes
+
+- [`6341ad6`](https://github.com/AwaleSagar/apple-foundation-vscode/commit/6341ad6cd1e89a887237fa0e57af13e0cefa6d7e) Thanks [@AwaleSagar](https://github.com/AwaleSagar)! - Redesign the Local Chat sidebar with temporary conversations, context previews, and on-demand related code suggestions. Show skipped review chunks, file truncation, and trimmed chat history separately.
+
 ## 0.5.1
 
 ### Patch Changes
